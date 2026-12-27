@@ -24,6 +24,7 @@ Import the module as `qq_api`. The root re-exports the typed surface used by `ap
 - `ParsedEvent.msgId`, `ParsedEvent.msgIdx`, `ParsedEvent.conversation`, `ParsedEvent.ingress`, and dispatch `sequence`
 - `rest.Client` send and reply helpers, plus `ReplySeq` for `(msg_id, msg_seq)`
 - `gateway.Gateway` Identify, Heartbeat, Resume, and reconnect
+- `Gateway.commitSeq` supplies the committed Resume `seq`; close codes follow the edge-contract table
 - `webhook.handle` and `webhook.Server` as the optional callback transport
 - `redact` for log-safe credential scrubbing
 

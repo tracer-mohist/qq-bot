@@ -30,6 +30,31 @@ pub const Options = struct {
     max_reconnects: u32 = 8,
 };
 
+pub const CloseAction = enum {
+    resume_session,
+    identify,
+    resume_or_identify,
+    stop,
+    fatal,
+};
+
+pub fn parseCloseCode(payload: []const u8) u16 {
+    if (payload.len < 2) return 1005;
+    return std.mem.readInt(u16, payload[0..2], .big);
+}
+
+pub fn classifyClose(code: u16) CloseAction {
+    return switch (code) {
+        4009 => .resume_session,
+        4008 => .resume_or_identify,
+        4006, 4007 => .identify,
+        4900...4913 => .identify,
+        4914, 4915 => .stop,
+        4001, 4002, 4010...4014 => .fatal,
+        else => .resume_or_identify,
+    };
+}
+
 pub const Gateway = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -39,10 +64,34 @@ pub const Gateway = struct {
     options: Options,
     session_id: ?[]u8 = null,
     last_seq: ?i64 = null,
+    committed_seq: ?i64 = null,
+    last_close_code: ?u16 = null,
     heartbeat_interval_ms: u32 = 45000,
     stop_flag: std.atomic.Value(bool) = .init(false),
     write_mutex: std.Io.Mutex = .init,
     socket: ?*Socket = null,
+
+    /// Caller supplies the last committed dispatch `s` after durable commit.
+    pub fn commitSeq(self: *Gateway, seq: i64) void {
+        self.committed_seq = seq;
+    }
+
+    fn clearSession(self: *Gateway) void {
+        if (self.session_id) |id| self.allocator.free(id);
+        self.session_id = null;
+        self.last_seq = null;
+        self.committed_seq = null;
+    }
+
+    fn applyClose(self: *Gateway, code: u16) !void {
+        self.last_close_code = code;
+        switch (classifyClose(code)) {
+            .resume_session, .resume_or_identify => {},
+            .identify => self.clearSession(),
+            .stop => return error.GatewayStopped,
+            .fatal => return error.GatewayFatal,
+        }
+    }
 
     pub fn deinit(self: *Gateway) void {
         self.stop();
@@ -61,6 +110,10 @@ pub const Gateway = struct {
             self.runOnce() catch |err| {
                 log.warn("gateway session ended: {s}", .{@errorName(err)});
                 if (self.stop_flag.load(.acquire)) return;
+                switch (err) {
+                    error.GatewayStopped, error.GatewayFatal => return err,
+                    else => {},
+                }
                 try backoff(self.io, attempt);
                 continue;
             };
@@ -82,16 +135,22 @@ pub const Gateway = struct {
             self.socket = null;
         }
 
-        const hello_text = try sock.readText(self.allocator);
+        const hello_text = try self.readGatewayText(sock);
         defer self.allocator.free(hello_text);
         const hello = try parseHello(self.allocator, hello_text);
         self.heartbeat_interval_ms = hello.heartbeat_interval;
 
         const access = try self.tokens.get();
         if (self.session_id) |sid| {
-            const resume_payload = try encodeResume(self.allocator, access, sid, self.last_seq);
-            defer self.allocator.free(resume_payload);
-            try self.writeText(sock, resume_payload);
+            if (self.committed_seq) |seq| {
+                const resume_payload = try encodeResume(self.allocator, access, sid, seq);
+                defer self.allocator.free(resume_payload);
+                try self.writeText(sock, resume_payload);
+            } else {
+                const identify = try encodeIdentify(self.allocator, access, self.options.intents, self.options.shard);
+                defer self.allocator.free(identify);
+                try self.writeText(sock, identify);
+            }
         } else {
             const identify = try encodeIdentify(self.allocator, access, self.options.intents, self.options.shard);
             defer self.allocator.free(identify);
@@ -106,13 +165,21 @@ pub const Gateway = struct {
         }
 
         while (!self.stop_flag.load(.acquire)) {
-            const text = sock.readText(self.allocator) catch |err| switch (err) {
-                error.ConnectionClose, error.EndOfStream => return error.Disconnected,
-                else => |e| return e,
-            };
+            const text = try self.readGatewayText(sock);
             defer self.allocator.free(text);
             try self.handlePayload(sock, text);
         }
+    }
+
+    fn readGatewayText(self: *Gateway, sock: *Socket) ![]u8 {
+        return sock.readText(self.allocator) catch |err| switch (err) {
+            error.ConnectionClose => {
+                try self.applyClose(sock.close_code);
+                return error.Disconnected;
+            },
+            error.EndOfStream => return error.Disconnected,
+            else => |e| return e,
+        };
     }
 
     fn writeText(self: *Gateway, sock: *Socket, text: []const u8) !void {
@@ -138,9 +205,7 @@ pub const Gateway = struct {
             .reconnect => return error.ReconnectRequested,
             .invalid_session => {
                 // Official pages do not document opcode 9 `d`. Drop the session and Identify.
-                if (self.session_id) |id| self.allocator.free(id);
-                self.session_id = null;
-                self.last_seq = null;
+                self.clearSession();
                 return error.InvalidSession;
             },
             .dispatch => try self.handleDispatch(bytes, parsed),
@@ -156,6 +221,7 @@ pub const Gateway = struct {
             });
             if (self.session_id) |id| self.allocator.free(id);
             self.session_id = try self.allocator.dupe(u8, ready.session_id);
+            self.committed_seq = null;
             log.info("gateway ready", .{});
             return;
         }
@@ -301,6 +367,7 @@ const Socket = struct {
     tls_read_buf: []u8,
     tls_write_buf: []u8,
     closed: bool = false,
+    close_code: u16 = 1005,
 
     fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8) !*Socket {
         const uri = try std.Uri.parse(url);
@@ -429,7 +496,10 @@ const Socket = struct {
                     try self.writer().flush();
                 },
                 .pong => {},
-                .connection_close => return error.ConnectionClose,
+                .connection_close => {
+                    self.close_code = parseCloseCode(frame.payload);
+                    return error.ConnectionClose;
+                },
                 else => return error.UnexpectedOpCode,
             }
         }
@@ -613,6 +683,46 @@ test "intent covers C2C and group at messages" {
     try std.testing.expectEqual(@as(u32, 1 << 25), intent_group_and_c2c);
 }
 
+test "close frame payload keeps the status code" {
+    var payload: [2]u8 = undefined;
+    std.mem.writeInt(u16, &payload, 4009, .big);
+    try std.testing.expectEqual(@as(u16, 4009), parseCloseCode(&payload));
+    try std.testing.expectEqual(@as(u16, 1005), parseCloseCode(&.{}));
+}
+
+test "close code table matches the edge contract" {
+    try std.testing.expect(classifyClose(4009) == .resume_session);
+    try std.testing.expect(classifyClose(4008) == .resume_or_identify);
+    try std.testing.expect(classifyClose(4006) == .identify);
+    try std.testing.expect(classifyClose(4007) == .identify);
+    try std.testing.expect(classifyClose(4900) == .identify);
+    try std.testing.expect(classifyClose(4913) == .identify);
+    try std.testing.expect(classifyClose(4914) == .stop);
+    try std.testing.expect(classifyClose(4915) == .stop);
+    try std.testing.expect(classifyClose(4001) == .fatal);
+    try std.testing.expect(classifyClose(4002) == .fatal);
+    try std.testing.expect(classifyClose(4010) == .fatal);
+    try std.testing.expect(classifyClose(4014) == .fatal);
+}
+
+test "applyClose identifies after 4006 and stops on 4914" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    gw.commitSeq(1);
+    try gw.applyClose(4006);
+    try std.testing.expect(gw.session_id == null);
+    try std.testing.expect(gw.committed_seq == null);
+
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    gw.commitSeq(1);
+    try std.testing.expectError(error.GatewayStopped, gw.applyClose(4914));
+    try std.testing.expectError(error.GatewayFatal, gw.applyClose(4001));
+    try gw.applyClose(4009);
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 1), gw.committed_seq);
+}
+
 const MockGateway = struct {
     io: std.Io,
     server: std.Io.net.Server,
@@ -726,6 +836,7 @@ const ResumeMock = struct {
     server: std.Io.net.Server,
     port: u16 = 0,
     scenario: ResumeScenario,
+    close_code: ?u16 = null,
     stop: std.atomic.Value(bool) = .init(false),
     ws_hits: std.atomic.Value(u32) = .init(0),
     saw_identify: std.atomic.Value(bool) = .init(false),
@@ -803,6 +914,12 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
 
     if (hit == 0) {
         try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
+        if (state.close_code) |code| {
+            var payload: [2]u8 = undefined;
+            std.mem.writeInt(u16, &payload, code, .big);
+            try ws.writeMessage(&payload, .connection_close);
+            return;
+        }
         switch (state.scenario) {
             .reconnect_then_resume => try ws.writeMessage("{\"op\":7}", .text),
             .invalid_then_identify => try ws.writeMessage("{\"op\":9,\"d\":false}", .text),
@@ -873,10 +990,56 @@ test "gateway reconnect then resume uses stored session" {
     try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
     try std.testing.expectEqual(@as(?i64, 1), gw.last_seq);
 
+    gw.commitSeq(1);
     try std.testing.expectError(error.Disconnected, gw.runOnce());
     try std.testing.expect(state.saw_resume.load(.acquire));
     try std.testing.expect(state.resume_has_session.load(.acquire));
     try std.testing.expect(state.resume_has_seq.load(.acquire));
+}
+
+test "reconnect without committed seq identifies instead of resume" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{},
+    };
+    defer gw.deinit();
+
+    try std.testing.expectError(error.ReconnectRequested, gw.runOnce());
+    try std.testing.expectEqual(@as(?i64, 1), gw.last_seq);
+    try std.testing.expect(gw.committed_seq == null);
+
+    state.saw_identify.store(false, .release);
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expect(state.saw_identify.load(.acquire));
+    try std.testing.expect(!state.saw_resume.load(.acquire));
 }
 
 test "non-resumable invalid session identifies again" {
@@ -966,4 +1129,168 @@ test "invalid session identifies again even when d is true" {
     try std.testing.expectError(error.Disconnected, gw.runOnce());
     try std.testing.expect(state.saw_identify.load(.acquire));
     try std.testing.expect(!state.saw_resume.load(.acquire));
+}
+
+fn startCloseGateway(state: *ResumeMock, gw: *Gateway, tokens: *token.Manager, http: *std.http.Client, api_base: []const u8) void {
+    gw.* = .{
+        .allocator = std.testing.allocator,
+        .io = state.io,
+        .http = http,
+        .tokens = tokens,
+        .api_base = api_base,
+        .options = .{ .max_reconnects = 2 },
+    };
+}
+
+test "close 4009 resumes only after committed seq" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+        .close_code = 4009,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var gw: Gateway = undefined;
+    startCloseGateway(&state, &gw, &tokens, &http, api_base);
+    defer gw.deinit();
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expectEqual(@as(?u16, 4009), gw.last_close_code);
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    gw.commitSeq(1);
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expect(state.saw_resume.load(.acquire));
+    try std.testing.expect(state.resume_has_seq.load(.acquire));
+}
+
+test "close 4006 identifies on the next connection" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+        .close_code = 4006,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var gw: Gateway = undefined;
+    startCloseGateway(&state, &gw, &tokens, &http, api_base);
+    defer gw.deinit();
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expectEqual(@as(?u16, 4006), gw.last_close_code);
+    try std.testing.expect(gw.session_id == null);
+
+    state.saw_identify.store(false, .release);
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expect(state.saw_identify.load(.acquire));
+    try std.testing.expect(!state.saw_resume.load(.acquire));
+}
+
+test "close 4007 drops the session" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+        .close_code = 4007,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var gw: Gateway = undefined;
+    startCloseGateway(&state, &gw, &tokens, &http, api_base);
+    defer gw.deinit();
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expectEqual(@as(?u16, 4007), gw.last_close_code);
+    try std.testing.expect(gw.session_id == null);
+}
+
+test "close 4914 and 4001 do not blindly retry" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+        .close_code = 4914,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var gw: Gateway = undefined;
+    startCloseGateway(&state, &gw, &tokens, &http, api_base);
+    defer gw.deinit();
+
+    try std.testing.expectError(error.GatewayStopped, gw.run());
+    try std.testing.expectEqual(@as(?u16, 4914), gw.last_close_code);
+
+    state.close_code = 4001;
+    state.ws_hits.store(0, .release);
+    var gw_fatal: Gateway = undefined;
+    startCloseGateway(&state, &gw_fatal, &tokens, &http, api_base);
+    defer gw_fatal.deinit();
+    try std.testing.expectError(error.GatewayFatal, gw_fatal.run());
+    try std.testing.expectEqual(@as(?u16, 4001), gw_fatal.last_close_code);
 }
