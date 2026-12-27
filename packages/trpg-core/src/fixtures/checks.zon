@@ -1,0 +1,26 @@
+.{
+    .events = .{
+        .{ .roll = 1, .target = 1, .success = true },
+        .{ .roll = 50, .target = 50, .success = true },
+        .{ .roll = 51, .target = 50, .success = false },
+        .{ .roll = 100, .target = 99, .success = false },
+        .{ .roll = 47, .target = 50, .elapsed_rounds = 2, .success = false },
+        .{ .roll = 46, .target = 50, .elapsed_rounds = 2, .success = true },
+    },
+    .growth = .{
+        .{ .roll = 40, .current = 40, .success = false },
+        .{ .roll = 41, .current = 40, .success = true },
+        .{ .roll = 1, .current = 1, .success = false },
+        .{ .roll = 100, .current = 99, .success = true },
+    },
+    .advantage = .{
+        .{ .a = 80, .b = 20, .target = 50, .kept = 20, .success = true },
+        .{ .a = 10, .b = 90, .target = 50, .kept = 10, .success = true },
+        .{ .a = 70, .b = 60, .target = 50, .kept = 60, .success = false },
+    },
+    .disadvantage = .{
+        .{ .a = 80, .b = 20, .target = 50, .kept = 80, .success = false },
+        .{ .a = 10, .b = 90, .target = 50, .kept = 90, .success = false },
+        .{ .a = 40, .b = 30, .target = 50, .kept = 40, .success = true },
+    },
+}
