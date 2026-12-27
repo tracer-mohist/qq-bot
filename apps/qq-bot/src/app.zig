@@ -22,6 +22,8 @@ const clock_mod = @import("runtime/clock.zig");
 const timers_mod = @import("runtime/timers.zig");
 const actor_mod = @import("runtime/actor.zig");
 const log_mod = @import("runtime/log.zig");
+const deliberation_mod = @import("runtime/deliberation.zig");
+const tool_tree = @import("trpg/tool_tree.zig");
 
 pub const App = struct {
     allocator: Allocator,
@@ -48,6 +50,9 @@ pub const App = struct {
     committed_seq: ?i64 = null,
     gateway_session: []u8 = &.{},
     chat_commits: u32 = 0,
+    deliberation: deliberation_mod.Store,
+    model_calls: u32 = 0,
+    tools: tool_tree.Store,
 
     pub fn init(
         allocator: Allocator,
@@ -78,6 +83,8 @@ pub const App = struct {
             .mailbox = actor_mod.Mailbox.init(allocator),
             .pending = std.StringHashMap(router.PendingNav).init(allocator),
             .event_log = try log_mod.Log.open(allocator, io, runtime.data_dir, runtime.log_segment_records),
+            .deliberation = deliberation_mod.Store.init(allocator),
+            .tools = tool_tree.Store.init(allocator),
         };
         errdefer app.model.deinit();
         app.bind();
@@ -96,6 +103,8 @@ pub const App = struct {
         self.mailbox.deinit();
         self.pending.deinit();
         self.event_log.deinit();
+        self.deliberation.deinit();
+        self.tools.deinit();
         for (self.intents.items) |intent| self.allocator.free(intent);
         self.intents.deinit(self.allocator);
         if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
@@ -118,6 +127,10 @@ pub const App = struct {
             .pending = &self.pending,
             .log_message_bodies = self.runtime.log_message_bodies,
             .persist_delete = self.runtime.persist_delete,
+            .deliberation = &self.deliberation,
+            .event_log = &self.event_log,
+            .model_calls = &self.model_calls,
+            .tools = &self.tools,
         };
     }
 
@@ -274,15 +287,23 @@ pub const App = struct {
     fn persistNow(self: *App) !void {
         const sessions = try self.sessions.encode(self.allocator);
         defer self.allocator.free(sessions);
+        const history = try self.sessions.encodeHistory(self.allocator);
+        defer self.allocator.free(history);
         const dedup = try self.dedup.encode(self.allocator);
         defer self.allocator.free(dedup);
+        const deliberation = try self.deliberation.encode(self.allocator);
+        defer self.allocator.free(deliberation);
+        const tools = try self.tools.encode(self.allocator);
+        defer self.allocator.free(tools);
         const bytes = try persist.encodeSnapshot(self.allocator, .{
             .prng_seed = self.runtime.prng_seed,
             .dedup = dedup,
             .sessions = sessions,
-            .history = sessions,
+            .history = history,
             .gateway_session = self.gateway_session,
             .gateway_seq = self.committed_seq orelse 0,
+            .deliberation = deliberation,
+            .tools = tools,
         });
         defer self.allocator.free(bytes);
         try persist.saveAtomic(self.io, self.runtime.data_dir, bytes);
@@ -296,9 +317,25 @@ pub const App = struct {
     }
 
     fn restore(self: *App) !void {
-        const loaded = try persist.load(self.io, self.allocator, self.runtime.data_dir) orelse return;
-        defer self.allocator.free(loaded);
-        try self.sessions.load(loaded);
+        if (try persist.load(self.io, self.allocator, self.runtime.data_dir)) |loaded| {
+            defer self.allocator.free(loaded);
+            try self.sessions.load(loaded);
+        }
+        const Replay = struct {
+            store: *deliberation_mod.Store,
+            fn visit(replay: *@This(), payload: []const u8) !void {
+                const first = std.mem.indexOfScalar(u8, payload, '\t') orelse return;
+                const rest = payload[first + 1 ..];
+                if (std.mem.indexOfScalar(u8, rest, '\t')) |second| {
+                    const kind = std.meta.stringToEnum(deliberation_mod.Kind, rest[0..second]) orelse .narration_plan;
+                    try replay.store.recordKind(payload[0..first], kind, rest[second + 1 ..]);
+                } else {
+                    try replay.store.record(payload[0..first], rest);
+                }
+            }
+        };
+        var replay = Replay{ .store = &self.deliberation };
+        try self.event_log.replay(self.allocator, "deliberation", &replay);
     }
 };
 

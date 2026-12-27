@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 const ports = @import("../ports.zig");
 
 pub const Visibility = enum { public, player, gm };
+pub const max_children: u8 = 7;
+pub const Error = error{TooManyChildren} || Allocator.Error;
 
 pub const Entry = struct {
     visibility: Visibility,
@@ -46,7 +48,10 @@ pub const Tree = struct {
         role: ports.ChatTurn.Role,
         text: []const u8,
         checkpoint: bool,
-    ) Allocator.Error!u64 {
+    ) Error!u64 {
+        if (self.leaf_id) |parent| {
+            if (self.childCount(parent) >= max_children) return error.TooManyChildren;
+        }
         var node = Node{
             .id = self.next_id,
             .parent_id = self.leaf_id,
@@ -83,6 +88,33 @@ pub const Tree = struct {
         return node.checkpoint;
     }
 
+    pub fn childCount(self: *const Tree, parent_id: u64) u8 {
+        var count: u8 = 0;
+        for (self.nodes.items) |node| {
+            if (node.parent_id) |parent| {
+                if (parent == parent_id) count += 1;
+            }
+        }
+        return count;
+    }
+
+    pub fn encode(self: *const Tree, allocator: Allocator, session_key: []const u8) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.nodes.items) |node| {
+            try out.print(allocator, "N {s} {d} {?d} {d}\n", .{
+                session_key,
+                node.id,
+                node.parent_id,
+                @intFromBool(node.checkpoint),
+            });
+            for (node.entries.items) |entry| {
+                try out.print(allocator, "E {s} {s}\n", .{ @tagName(entry.visibility), entry.text });
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     /// Active path from root to leaf. Caller frees the returned slice, not the nodes.
     pub fn activePath(self: *const Tree, allocator: Allocator) Allocator.Error![]u64 {
         var ids: std.ArrayList(u64) = .empty;
@@ -96,7 +128,7 @@ pub const Tree = struct {
         return ids.toOwnedSlice(allocator);
     }
 
-    pub fn clonePrefix(self: *const Tree, allocator: Allocator, checkpoint_id: u64) Allocator.Error!Tree {
+    pub fn clonePrefix(self: *const Tree, allocator: Allocator, checkpoint_id: u64) Error!Tree {
         var cloned = Tree.init(allocator);
         errdefer cloned.deinit();
         const path = try self.activePathTo(allocator, checkpoint_id);

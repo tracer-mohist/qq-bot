@@ -65,6 +65,37 @@ pub const Log = struct {
         self.records_in_segment += 1;
         return seq;
     }
+
+    pub fn replay(self: *Log, allocator: Allocator, comptime kind: []const u8, visitor: anytype) !void {
+        var cwd = Io.Dir.cwd();
+        var dir = cwd.openDir(self.io, self.dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        defer dir.close(self.io);
+        var segment: u32 = 1;
+        while (segment <= self.segment) : (segment += 1) {
+            const name = try std.fmt.allocPrint(allocator, "seg-{d:0>4}.log", .{segment});
+            defer allocator.free(name);
+            const bytes = dir.readFileAlloc(self.io, name, allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            defer allocator.free(bytes);
+            var lines = std.mem.splitScalar(u8, bytes, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const first = std.mem.indexOfScalar(u8, line, '|') orelse continue;
+                const second = std.mem.indexOfScalarPos(u8, line, first + 1, '|') orelse continue;
+                const last = std.mem.lastIndexOfScalar(u8, line, '|') orelse continue;
+                if (last <= second) continue;
+                const rec_kind = line[first + 1 .. second];
+                const payload = line[second + 1 .. last];
+                if (!std.mem.eql(u8, rec_kind, kind)) continue;
+                try visitor.visit(payload);
+            }
+        }
+    }
 };
 
 pub fn crc32(kind: []const u8, payload: []const u8) u32 {

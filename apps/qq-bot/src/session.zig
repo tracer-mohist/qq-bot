@@ -78,22 +78,22 @@ pub const SessionStore = struct {
         return session;
     }
 
-    pub fn appendUser(self: *SessionStore, session: *Session, text: []const u8) Allocator.Error!void {
+    pub fn appendUser(self: *SessionStore, session: *Session, text: []const u8) history.Error!void {
         try self.appendUserMsg(session, text, null);
     }
 
-    pub fn appendUserMsg(self: *SessionStore, session: *Session, text: []const u8, qq_msg_id: ?[]const u8) Allocator.Error!void {
+    pub fn appendUserMsg(self: *SessionStore, session: *Session, text: []const u8, qq_msg_id: ?[]const u8) history.Error!void {
         _ = self;
         _ = qq_msg_id;
         _ = try session.tree.append(.public, "", .user, text, false);
     }
 
-    pub fn appendAssistant(self: *SessionStore, session: *Session, text: []const u8) Allocator.Error!void {
+    pub fn appendAssistant(self: *SessionStore, session: *Session, text: []const u8) history.Error!void {
         _ = self;
         _ = try session.tree.append(.public, "", .assistant, text, false);
     }
 
-    pub fn appendPlayer(self: *SessionStore, session: *Session, reader_id: []const u8, text: []const u8) Allocator.Error!void {
+    pub fn appendPlayer(self: *SessionStore, session: *Session, reader_id: []const u8, text: []const u8) history.Error!void {
         _ = self;
         _ = try session.tree.append(.player, reader_id, .user, text, false);
     }
@@ -143,6 +143,40 @@ pub const SessionStore = struct {
         return collected.toOwnedSlice(allocator);
     }
 
+    pub fn appendDeliberation(self: *SessionStore, session: *Session, text: []const u8) history.Error!void {
+        _ = self;
+        _ = try session.tree.append(.gm, "", .assistant, text, false);
+    }
+
+    pub fn encodeHistory(self: *SessionStore, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var it = self.sessions.iterator();
+        while (it.next()) |entry| {
+            const encoded = try entry.value_ptr.*.tree.encode(allocator, entry.value_ptr.*.key);
+            defer allocator.free(encoded);
+            try out.appendSlice(allocator, encoded);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn exportBiography(self: *SessionStore, session: *const Session, allocator: Allocator) Allocator.Error![]u8 {
+        _ = self;
+        const path = try session.tree.activePath(allocator);
+        defer allocator.free(path);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (path) |id| {
+            const node = findNode(&session.tree, id) orelse continue;
+            for (node.entries.items) |entry| {
+                if (entry.visibility == .gm) continue;
+                try out.appendSlice(allocator, entry.text);
+                try out.append(allocator, '\n');
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn viewHistory(self: *SessionStore, session: *const Session, allocator: Allocator) Allocator.Error![]u8 {
         _ = self;
         const path = try session.tree.activePath(allocator);
@@ -174,7 +208,12 @@ pub const SessionStore = struct {
             }
             for (session.tree.nodes.items) |node| {
                 for (node.entries.items) |item| {
-                    try out.appendSlice(allocator, if (item.role == .user) "U " else "A ");
+                    const tag: []const u8 = switch (item.visibility) {
+                        .gm => "M ",
+                        .player => "P ",
+                        .public => if (item.role == .user) "U " else "A ",
+                    };
+                    try out.appendSlice(allocator, tag);
                     try appendEscaped(allocator, &out, item.text);
                     try out.append(allocator, '\n');
                 }
@@ -183,7 +222,7 @@ pub const SessionStore = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    pub fn load(self: *SessionStore, bytes: []const u8) Allocator.Error!void {
+    pub fn load(self: *SessionStore, bytes: []const u8) history.Error!void {
         var current: ?*Session = null;
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
@@ -195,6 +234,13 @@ pub const SessionStore = struct {
                 'G' => if (current) |session| try self.recordActiveGame(session, payload),
                 'U' => if (current) |session| try self.appendUser(session, payload),
                 'A' => if (current) |session| try self.appendAssistant(session, payload),
+                'M' => if (current) |session| {
+                    _ = session.tree.append(.gm, "", .assistant, payload, false) catch |err| switch (err) {
+                        error.TooManyChildren => {},
+                        else => |e| return e,
+                    };
+                },
+                'P' => if (current) |session| try self.appendPlayer(session, "", payload),
                 else => {},
             }
         }

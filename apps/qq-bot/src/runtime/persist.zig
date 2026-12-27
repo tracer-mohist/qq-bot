@@ -17,6 +17,8 @@ pub const Snapshot = struct {
     history: []const u8 = "",
     timers: []const u8 = "",
     intents: []const u8 = "",
+    deliberation: []const u8 = "",
+    tools: []const u8 = "",
 };
 
 pub fn saveAtomic(io: Io, dir_path: []const u8, bytes: []const u8) !void {
@@ -70,6 +72,8 @@ pub fn encodeSnapshot(allocator: Allocator, snapshot: Snapshot) Allocator.Error!
     try appendSection(allocator, &out, "history", snapshot.history);
     try appendSection(allocator, &out, "timers", snapshot.timers);
     try appendSection(allocator, &out, "intents", snapshot.intents);
+    try appendSection(allocator, &out, "deliberation", snapshot.deliberation);
+    try appendSection(allocator, &out, "tools", snapshot.tools);
     return out.toOwnedSlice(allocator);
 }
 

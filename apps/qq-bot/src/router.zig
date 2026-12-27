@@ -8,6 +8,10 @@ const events = @import("runtime/events.zig");
 const clock_mod = @import("runtime/clock.zig");
 const aggregate = @import("trpg/aggregate.zig");
 const timers_mod = @import("runtime/timers.zig");
+const deliberation_mod = @import("runtime/deliberation.zig");
+const log_mod = @import("runtime/log.zig");
+const decide_mod = @import("trpg/decide.zig");
+const tool_tree = @import("trpg/tool_tree.zig");
 
 pub const PendingNav = struct {
     kind: enum { fork, switch_game },
@@ -28,6 +32,10 @@ pub const Context = struct {
     pending: *std.StringHashMap(PendingNav),
     log_message_bodies: bool = false,
     persist_delete: bool = false,
+    deliberation: ?*deliberation_mod.Store = null,
+    event_log: ?*log_mod.Log = null,
+    model_calls: *u32,
+    tools: ?*tool_tree.Store = null,
 };
 
 pub fn handle(ctx: *Context, message: ports.InboundMessage) ![]u8 {
@@ -69,7 +77,7 @@ fn dispatch(
         return ctx.content.render(ctx.allocator, .copy_help, "", ctx.bot_name);
     }
     if (std.mem.eql(u8, parsed.name, "/roll")) {
-        return ctx.engines.trpg.roll(ctx.allocator, if (parsed.args.len == 0) "1d20" else parsed.args);
+        return rollTool(ctx, key, if (parsed.args.len == 0) "1d20" else parsed.args);
     }
     if (std.mem.eql(u8, parsed.name, "/scene")) {
         const game = ctx.games.getByChannel(key, conv.active_game_id) orelse {
@@ -257,10 +265,25 @@ fn expireIfNeeded(ctx: *Context, conv: *session_mod.Session, key: []const u8) !v
 
 fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game) ![]u8 {
     ctx.timers.cancel(game.channel_key, game.round_id);
-    try ctx.games.interpret(game, ctx.model);
-    try ctx.games.resolve(game, ctx.engines);
+    const turn_key = try deliberation_mod.turnKey(ctx.allocator, game.channel_key, game.key, "round");
+    defer ctx.allocator.free(turn_key);
+    try recordDeliberation(ctx, conv, turn_key, .observe, game.last_resolution);
+    if (ctx.tools) |tools| {
+        const lore = try tool_tree.lookup(tools, "world/lore", game.scenario_id);
+        try recordDeliberation(ctx, conv, turn_key, .tool_lookup, lore);
+    }
+    if (ctx.deliberation) |store| {
+        if (store.completedKind(turn_key, .adjudication_proposal) == null) {
+            try ctx.games.interpret(game, ctx.model);
+            try recordDeliberation(ctx, conv, turn_key, .adjudication_proposal, "interpreted");
+        }
+    } else {
+        try ctx.games.interpret(game, ctx.model);
+    }
+    if (!game.committed) try ctx.games.resolve(game, ctx.engines);
     const reply = try ctx.games.narrate(game, ctx.engines, ctx.model);
     errdefer ctx.allocator.free(reply);
+    try recordDeliberation(ctx, conv, turn_key, .narration_plan, reply);
     try ctx.sessions.appendAssistant(conv, reply);
     ctx.sessions.checkpoint(conv);
     if (game.phase != .ending) {
@@ -270,6 +293,41 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
     return reply;
 }
 
+fn recordDeliberation(
+    ctx: *Context,
+    conv: *session_mod.Session,
+    turn_key: []const u8,
+    kind: deliberation_mod.Kind,
+    text: []const u8,
+) !void {
+    if (ctx.deliberation) |store| {
+        try store.recordKind(turn_key, kind, text);
+        try ctx.sessions.appendDeliberation(conv, text);
+        if (ctx.event_log) |event_log| {
+            const payload = try std.fmt.allocPrint(ctx.allocator, "{s}\t{s}\t{s}", .{ turn_key, @tagName(kind), text });
+            defer ctx.allocator.free(payload);
+            _ = try event_log.append("deliberation", payload);
+        }
+    }
+}
+
+fn rollTool(ctx: *Context, channel_key: []const u8, expr: []const u8) ![]u8 {
+    const game = ctx.games.getByChannel(channel_key, null);
+    const decision = if (ctx.tools) |tools|
+        try tool_tree.proposeDice(tools, game, expr, ctx.clock, &ctx.games.prng)
+    else
+        decide_mod.decide(game, .{ .roll = expr }, ctx.clock, &ctx.games.prng, ctx.games.action_char_limit);
+    decide_mod.apply(game, decision.event);
+    if (ctx.event_log) |event_log| {
+        _ = try event_log.append("tool_intent", expr);
+    }
+    return switch (decision.event) {
+        .rolled => |rolled| std.fmt.allocPrint(ctx.allocator, "{s}={d}", .{ rolled.expr, rolled.value }),
+        .rejected => |reason| ctx.allocator.dupe(u8, reason),
+        .action_accepted => ctx.allocator.dupe(u8, "accepted"),
+    };
+}
+
 fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
     const prompt = try ctx.content.render(ctx.allocator, .prompt_system, "", ctx.bot_name);
     defer ctx.allocator.free(prompt);
@@ -277,6 +335,16 @@ fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
     const history = try ctx.sessions.modelMessages(conv, ctx.allocator);
     defer ctx.allocator.free(history);
 
+    const turn_key = try deliberation_mod.turnKey(ctx.allocator, conv.key, "chat", text);
+    defer ctx.allocator.free(turn_key);
+    if (ctx.deliberation) |store| {
+        if (store.completed(turn_key)) |recorded| {
+            try ctx.sessions.appendAssistant(conv, recorded);
+            return ctx.allocator.dupe(u8, recorded);
+        }
+    }
+
+    ctx.model_calls.* += 1;
     const reply = ctx.model.complete(ctx.allocator, .{
         .system_text = prompt,
         .messages = history,
@@ -290,6 +358,15 @@ fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
         return ctx.content.render(ctx.allocator, key, "", ctx.bot_name);
     };
     errdefer ctx.allocator.free(reply);
+    if (ctx.deliberation) |store| {
+        try store.record(turn_key, reply);
+        try ctx.sessions.appendDeliberation(conv, reply);
+        if (ctx.event_log) |event_log| {
+            const payload = try std.fmt.allocPrint(ctx.allocator, "{s}\t{s}", .{ turn_key, reply });
+            defer ctx.allocator.free(payload);
+            _ = try event_log.append("deliberation", payload);
+        }
+    }
     try ctx.sessions.appendAssistant(conv, reply);
     return reply;
 }
@@ -469,6 +546,9 @@ const TestHarness = struct {
     content_mock: MockContent = .{},
     model_mock: MockModel = .{},
     trpg_mock: @import("trpg/engine.zig").Mock = .{},
+    deliberation: deliberation_mod.Store,
+    tools: tool_tree.Store,
+    model_calls: u32 = 0,
     ctx: Context = undefined,
 
     fn init(self: *TestHarness) !void {
@@ -478,6 +558,8 @@ const TestHarness = struct {
             .games = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80),
             .timers = timers_mod.Scheduler.init(std.testing.allocator),
             .pending = std.StringHashMap(PendingNav).init(std.testing.allocator),
+            .deliberation = deliberation_mod.Store.init(std.testing.allocator),
+            .tools = tool_tree.Store.init(std.testing.allocator),
         };
         self.ctx = .{
             .allocator = self.allocator,
@@ -490,6 +572,9 @@ const TestHarness = struct {
             .clock = self.clock.clock(),
             .timers = &self.timers,
             .pending = &self.pending,
+            .deliberation = &self.deliberation,
+            .model_calls = &self.model_calls,
+            .tools = &self.tools,
         };
     }
 
@@ -504,5 +589,45 @@ const TestHarness = struct {
         self.timers.deinit();
         self.games.deinit();
         self.sessions.deinit();
+        self.deliberation.deinit();
+        self.tools.deinit();
     }
 };
+
+test "replayed deliberation skips a second model call" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const first = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-delib",
+        .content = "hello",
+        .user_openid = "u1",
+    });
+    defer harness.allocator.free(first);
+    const calls = harness.model_calls;
+    const second = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-delib-2",
+        .content = "hello",
+        .user_openid = "u1",
+    });
+    defer harness.allocator.free(second);
+    try std.testing.expectEqual(calls, harness.model_calls);
+    try std.testing.expectEqualStrings(first, second);
+}
+
+test "biography omits gm deliberation" {
+    var store = session_mod.SessionStore.init(std.testing.allocator, 8);
+    defer store.deinit();
+    const session = try store.open("group:g1");
+    try store.appendUser(session, "hello");
+    try store.appendDeliberation(session, "secret plan");
+    try store.appendAssistant(session, "hi");
+    const bio = try store.exportBiography(session, std.testing.allocator);
+    defer std.testing.allocator.free(bio);
+    try std.testing.expect(std.mem.indexOf(u8, bio, "secret plan") == null);
+    const turns = try store.modelMessages(session, std.testing.allocator);
+    defer std.testing.allocator.free(turns);
+    for (turns) |turn| try std.testing.expect(std.mem.indexOf(u8, turn.content, "secret plan") == null);
+}

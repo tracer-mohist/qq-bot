@@ -75,9 +75,16 @@ test "group TRPG fixture starts a lobby" {
 }
 
 test "webhook validation fixture is accepted by qq-api" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const ts = "1725442341";
+    var hex: [qq_api.sign.signature_hex_length]u8 = undefined;
+    try qq_api.sign.signHex(std.testing.allocator, secret, ts, qq_api.fixtures.webhook_validation, &hex);
     var response = try qq_api.webhook.handle(std.testing.allocator, std.testing.io, .{
-        .secret = "DG5g3B4j9X2KOErG",
+        .secret = secret,
+        .max_skew_seconds = 0,
     }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
         .body = qq_api.fixtures.webhook_validation,
     });
     defer response.deinit(std.testing.allocator);
@@ -125,6 +132,8 @@ const Harness = struct {
     content_mock: qq_bot.router.MockContent = .{},
     model_mock: qq_bot.router.MockModel = .{},
     trpg_mock: qq_bot.trpg_mock.Mock = .{},
+    deliberation: @import("qq_bot").deliberation.Store,
+    model_calls: u32 = 0,
     ctx: qq_bot.router.Context = undefined,
 
     fn init(self: *Harness) !void {
@@ -134,6 +143,7 @@ const Harness = struct {
             .games = qq_bot.aggregate.Store.init(std.testing.allocator, 1, 60_000, 80),
             .timers = qq_bot.timers.Scheduler.init(std.testing.allocator),
             .pending = std.StringHashMap(qq_bot.router.PendingNav).init(std.testing.allocator),
+            .deliberation = qq_bot.deliberation.Store.init(std.testing.allocator),
         };
         self.ctx = .{
             .allocator = self.allocator,
@@ -146,6 +156,8 @@ const Harness = struct {
             .clock = self.clock.clock(),
             .timers = &self.timers,
             .pending = &self.pending,
+            .deliberation = &self.deliberation,
+            .model_calls = &self.model_calls,
         };
     }
 
@@ -160,5 +172,6 @@ const Harness = struct {
         self.timers.deinit();
         self.games.deinit();
         self.sessions.deinit();
+        self.deliberation.deinit();
     }
 };

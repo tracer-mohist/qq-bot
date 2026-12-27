@@ -33,6 +33,7 @@ pub const aggregate = @import("trpg/aggregate.zig");
 pub const clock = @import("runtime/clock.zig");
 pub const timers = @import("runtime/timers.zig");
 pub const trpg_mock = @import("trpg/engine.zig");
+pub const deliberation = @import("runtime/deliberation.zig");
 
 test {
     _ = @import("config.zig");
@@ -52,4 +53,7 @@ test {
     _ = @import("runtime/log.zig");
     _ = @import("runtime/timers.zig");
     _ = @import("runtime/actor.zig");
+    _ = @import("runtime/deliberation.zig");
+    _ = @import("trpg/decide.zig");
+    _ = @import("trpg/tool_tree.zig");
 }
