@@ -362,7 +362,7 @@ pub const App = struct {
         self.chat_commits += 1;
         try self.persistNow();
         if (self.crash_point == .after_commit_before_send) return error.SimulatedCrash;
-        try self.drainOutbox();
+        try self.flushInbound(message.message_id);
         self.dedup.markAcked(&keys);
         try self.persistNow();
     }
@@ -381,7 +381,33 @@ pub const App = struct {
             .message_id = message.message_id,
         }, reply);
         try self.persistNow();
-        try self.drainOutbox();
+        try self.flushInbound(message.message_id);
+    }
+
+    fn flushInbound(self: *App, message_id: []const u8) !void {
+        var waited_ms: u64 = 0;
+        const interval: u64 = self.outbox.min_interval_ms;
+        while (self.outbox.peek()) |item| {
+            if (!std.mem.eql(u8, item.target.message_id, message_id)) return;
+            const now = self.clock.clock().nowMs();
+            if (!self.outbox.ready(now)) {
+                const elapsed = now - self.outbox.last_send_ms;
+                const remain_i = if (elapsed >= interval) 0 else @as(i64, @intCast(interval)) - elapsed;
+                const remain: u64 = if (remain_i <= 0) 1 else @intCast(remain_i);
+                const budget = interval * (self.outbox.items.items.len + 1) + interval;
+                if (waited_ms + remain > budget) return error.OutboxWaitExceeded;
+                try Io.sleep(self.io, .fromMilliseconds(@intCast(remain)), .awake);
+                waited_ms += remain;
+                continue;
+            }
+            try self.qqPort().reply(item.target, item.content, item.msg_seq);
+            self.outbox.markSent(now);
+            try self.persistNow();
+            if (self.crash_point == .after_send_before_ack) return error.SimulatedCrash;
+            const sent = self.outbox.pop().?;
+            self.dedup.markAcked(&.{sent.message_id_owned});
+            outbox_mod.freeItem(self.allocator, sent);
+        }
     }
 
     fn drainOutbox(self: *App) !void {
@@ -1070,6 +1096,35 @@ test "paused expired collection window stays paused until switched back" {
     try std.testing.expect(app.mock_qq.sends.items.len >= before + 2);
     try std.testing.expectEqualStrings("m-pz-resume", app.mock_qq.sends.items[before].message_id);
     try std.testing.expect(resumed.deadline_ms > app.clock.clock().nowMs());
+}
+
+test "interval 400 sends narration then the command reply" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.action_timeout_ms = 40;
+    runtime.outbox_min_interval_ms = 400;
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    app.mock_model.reply = "The lantern answers.";
+    try app.handleAndReply(groupAppMsg("m-iv-start", "g-iv", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-iv-begin", "g-iv", "host", "/trpg begin"));
+    try app.handleAndReply(groupAppMsg("m-iv-act", "g-iv", "host", "look around"));
+    try std.testing.expect(app.outbox.items.items.len == 0);
+    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    const game = app.games.getByChannel("group:g-iv", null).?;
+    try std.testing.expect(aggregate.Store.roundDue(game, app.clock.clock()));
+    const before = app.mock_qq.sends.items.len;
+    try app.handleAndReply(groupAppMsg("m-iv-help", "g-iv", "host", "/help"));
+    try std.testing.expect(app.mock_qq.sends.items.len >= before + 2);
+    try std.testing.expectEqualStrings("m-iv-help", app.mock_qq.sends.items[before].message_id);
+    try std.testing.expectEqualStrings("m-iv-help", app.mock_qq.sends.items[before + 1].message_id);
+    try std.testing.expectEqualStrings("The lantern answers.", app.mock_qq.sends.items[before].content);
+    try std.testing.expect(app.mock_qq.sends.items[before].msg_seq != app.mock_qq.sends.items[before + 1].msg_seq);
+    try std.testing.expect(app.outbox.items.items.len == 0);
 }
 
 test "mock qq rejects a message id that was never received" {
