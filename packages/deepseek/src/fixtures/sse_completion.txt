@@ -1,0 +1,10 @@
+: keep-alive
+
+data: {"id":"cmpl-s","choices":[{"delta":{"content":"Hel"}}]}
+
+data: {"id":"cmpl-s","choices":[{"delta":{"content":"lo"}}]}
+
+data: {"id":"cmpl-s","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":3}}
+
+data: [DONE]
+
