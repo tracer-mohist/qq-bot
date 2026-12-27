@@ -44,7 +44,6 @@ test {
     _ = @import("app.zig");
     _ = @import("trpg/engine.zig");
     _ = @import("trpg/aggregate.zig");
-    _ = @import("trpg/history.zig");
     _ = @import("runtime/clock.zig");
     _ = @import("runtime/events.zig");
     _ = @import("runtime/outbox.zig");

@@ -128,7 +128,7 @@ fn trpgCommand(
         if (!std.mem.eql(u8, game.host_id, actor)) return ctx.allocator.dupe(u8, "host only");
         if (!ctx.games.begin(game, ctx.clock)) return ctx.allocator.dupe(u8, "cannot begin");
         _ = try ctx.timers.arm(key, game.deadline_ms, game.round_id);
-        ctx.sessions.checkpoint(conv);
+        try ctx.sessions.checkpoint(conv);
         return ctx.allocator.dupe(u8, "collecting");
     }
     if (std.mem.eql(u8, parsed.name, "leave")) {
@@ -173,7 +173,7 @@ fn startGame(ctx: *Context, conv: *session_mod.Session, key: []const u8, actor: 
     const start = ctx.engines.scenarios.startScene(scenario_id) orelse "gate";
     const game = try ctx.games.start(key, scenario_id, actor, start);
     try ctx.sessions.recordActiveGame(conv, game.key);
-    ctx.sessions.checkpoint(conv);
+    try ctx.sessions.checkpoint(conv);
     return std.fmt.allocPrint(ctx.allocator, "lobby {s}", .{game.key});
 }
 
@@ -218,13 +218,17 @@ fn applyNav(
     };
     switch (kind) {
         .fork => {
-            const checkpoint_id = std.fmt.parseInt(u64, target, 10) catch 0;
-            if (checkpoint_id != 0 and !conv.tree.isCheckpoint(checkpoint_id)) {
-                return ctx.allocator.dupe(u8, "need checkpoint");
+            if (target.len > 0) {
+                const checkpoint_id = std.fmt.parseInt(u64, target, 10) catch {
+                    return ctx.allocator.dupe(u8, "need checkpoint");
+                };
+                if (!conv.tree.isCheckpoint(checkpoint_id)) {
+                    return ctx.allocator.dupe(u8, "need checkpoint");
+                }
             }
             const forked = try ctx.games.forkFrom(game, actor);
             try ctx.sessions.recordActiveGame(conv, forked.key);
-            ctx.sessions.checkpoint(conv);
+            try ctx.sessions.checkpoint(conv);
             return std.fmt.allocPrint(ctx.allocator, "forked {s}", .{forked.key});
         },
         .switch_game => {
@@ -292,7 +296,7 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
     errdefer ctx.allocator.free(reply);
     try recordDeliberation(ctx, conv, turn_key, .narration_plan, reply);
     try ctx.sessions.appendAssistant(conv, reply);
-    ctx.sessions.checkpoint(conv);
+    try ctx.sessions.checkpoint(conv);
     if (game.phase != .ending) {
         _ = ctx.games.begin(game, ctx.clock);
         _ = try ctx.timers.arm(game.channel_key, game.deadline_ms, game.round_id);
@@ -346,6 +350,9 @@ fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
     defer ctx.allocator.free(turn_key);
     if (ctx.deliberation) |store| {
         if (store.completed(turn_key)) |recorded| {
+            if (recorded.len == 0) {
+                return ctx.content.render(ctx.allocator, .copy_model_unavailable, "", ctx.bot_name);
+            }
             try ctx.sessions.appendAssistant(conv, recorded);
             return ctx.allocator.dupe(u8, recorded);
         }
@@ -365,6 +372,11 @@ fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
         return ctx.content.render(ctx.allocator, key, "", ctx.bot_name);
     };
     errdefer ctx.allocator.free(reply);
+    if (reply.len == 0) {
+        const unavailable = try ctx.content.render(ctx.allocator, .copy_model_unavailable, "", ctx.bot_name);
+        ctx.allocator.free(reply);
+        return unavailable;
+    }
     if (ctx.deliberation) |store| {
         try store.record(turn_key, reply);
         try ctx.sessions.appendDeliberation(conv, reply);
@@ -582,6 +594,106 @@ test "group fork requires host confirmation" {
     });
     defer harness.allocator.free(asked);
     try std.testing.expectEqualStrings("confirm required", asked);
+}
+
+test "fork target must name a checkpoint including id 0" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const started = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-start",
+        .content = "/trpg start lantern",
+        .user_openid = "u-fork",
+    });
+    defer harness.allocator.free(started);
+    const conv = harness.sessions.sessions.get("c2c:u-fork").?;
+    try std.testing.expect(conv.tree.head_id == null);
+
+    const empty_target = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-empty",
+        .content = "/trpg fork",
+        .user_openid = "u-fork",
+    });
+    defer harness.allocator.free(empty_target);
+    try std.testing.expect(std.mem.startsWith(u8, empty_target, "forked "));
+
+    const started_plain = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-start-plain",
+        .content = "/trpg start lantern",
+        .user_openid = "u-fork-plain",
+    });
+    defer harness.allocator.free(started_plain);
+    const conv_plain = harness.sessions.sessions.get("c2c:u-fork-plain").?;
+    _ = try conv_plain.tree.append(null, &.{
+        .{ .visibility = .public, .text = "plain" },
+    }, false);
+    try std.testing.expect(!conv_plain.tree.isCheckpoint(0));
+    const zero_plain = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-zero-plain",
+        .content = "/trpg fork 0",
+        .user_openid = "u-fork-plain",
+    });
+    defer harness.allocator.free(zero_plain);
+    try std.testing.expectEqualStrings("need checkpoint", zero_plain);
+
+    const started_again = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-start-2",
+        .content = "/trpg start lantern",
+        .user_openid = "u-fork-2",
+    });
+    defer harness.allocator.free(started_again);
+    const conv2 = harness.sessions.sessions.get("c2c:u-fork-2").?;
+    _ = try conv2.tree.append(null, &.{
+        .{ .visibility = .public, .text = "root" },
+    }, true);
+    try std.testing.expect(conv2.tree.isCheckpoint(0));
+
+    const zero = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-zero",
+        .content = "/trpg fork 0",
+        .user_openid = "u-fork-2",
+    });
+    defer harness.allocator.free(zero);
+    try std.testing.expect(std.mem.startsWith(u8, zero, "forked "));
+
+    const missing = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-missing",
+        .content = "/trpg fork 9",
+        .user_openid = "u-fork-2",
+    });
+    defer harness.allocator.free(missing);
+    try std.testing.expectEqualStrings("need checkpoint", missing);
+
+    const bad = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-bad",
+        .content = "/trpg fork nope",
+        .user_openid = "u-fork-2",
+    });
+    defer harness.allocator.free(bad);
+    try std.testing.expectEqualStrings("need checkpoint", bad);
+}
+
+test "empty model reply is rejected on the chat path" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    harness.model_mock.reply = "";
+    const reply = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-empty-model",
+        .content = "hello",
+        .user_openid = "u-empty",
+    });
+    defer harness.allocator.free(reply);
+    try std.testing.expectEqualStrings("unavailable", reply);
 }
 
 const TestHarness = struct {
