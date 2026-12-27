@@ -95,6 +95,7 @@ test "runtime copy path match" {
         .branch_prefixes = &.{},
         .tag_prefix = "v",
         .runtime_copy_roots = &roots,
+        .recognized_roots = &.{},
         .allowed_edges = &.{},
     };
     try std.testing.expect(isRuntimeCopyPath("packages/qq-api/src/root.zig", pol));

@@ -21,6 +21,7 @@ pub const Policy = struct {
     branch_prefixes: []const []const u8,
     tag_prefix: []const u8,
     runtime_copy_roots: []const []const u8,
+    recognized_roots: []const []const u8,
     allowed_edges: []const Edge,
 };
 

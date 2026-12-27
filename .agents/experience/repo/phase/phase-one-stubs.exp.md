@@ -8,7 +8,8 @@ STEP.
 - `internal/repo-check` was implemented as the governance checker invoked by `zig build check`
 
 NOTE.
-- later phases can replace the stubs without changing the package-root list
+- later phases can replace the stubs without changing the present package-root list
+- later package roots stay recognized in policy until those directories land
 - docs 3+1 remains unconfirmed; this tree keeps `docs/README.md` and `docs/development.md` only
 
 ---

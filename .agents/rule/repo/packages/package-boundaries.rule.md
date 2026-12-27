@@ -2,11 +2,16 @@
 <!-- allowed dependency edges across apps, packages, and internal -->
 
 ROOTS
-- treat each path in `config/root.list` as a package root
+- treat each path in `config/root.list` as a present package root
+- recognize every path in `config/policy.zon` `recognized_roots`
+- allow a recognized root to stay absent until its package lands
+- require a present recognized directory to appear in `config/root.list`
 
 EDGES
-- allow `apps/qq-bot` to depend on `packages/qq-api`, `packages/deepseek`, and `packages/bot-content`
+- allow `apps/qq-bot` to depend on the runtime packages named in `config/policy.zon`
+- allow `internal/e2e-sim` to depend on `apps/qq-bot` and those same runtime packages
 - keep leaf packages free of cross-dependencies
 - isolate `internal/repo-check` from runtime code in both directions
+- forbid runtime code from depending on `internal/e2e-sim`
 
 ---

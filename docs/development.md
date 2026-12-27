@@ -2,7 +2,7 @@
 
 ## Current state
 
-The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the root `build.zig`. Governance checks live in `internal/repo-check`. The roots `apps/qq-bot`, `packages/qq-api`, `packages/deepseek`, and `packages/bot-content` exist as stubs.
+The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the root `build.zig`. Governance checks live in `internal/repo-check`. The roots `apps/qq-bot`, `packages/qq-api`, `packages/deepseek`, and `packages/bot-content` exist as stubs. Governance also recognizes `packages/trpg-core`, `packages/narrative-engine`, `packages/scenario-pack`, and `internal/e2e-sim` before those directories land.
 
 ## Layout
 
@@ -11,7 +11,7 @@ The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the ro
 - `internal/` holds private repository-only modules and incubating code
 - `internal/repo-check` is never imported by `apps/` or `packages/`
 
-Package roots are listed in `config/root.list`. Governance policy is in `config/policy.zon`. Projection mappings are in `config/projection.zon`.
+Present package roots are listed in `config/root.list`. Recognized roots, including roots that have not landed yet, are declared in `config/policy.zon`. Governance policy is in `config/policy.zon`. Projection mappings are in `config/projection.zon`.
 
 ## Toolchain
 

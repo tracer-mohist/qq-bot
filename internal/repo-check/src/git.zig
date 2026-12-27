@@ -81,6 +81,7 @@ test "conventional commit header" {
         .branch_prefixes = &.{"cursor/"},
         .tag_prefix = "v",
         .runtime_copy_roots = &.{},
+        .recognized_roots = &.{},
         .allowed_edges = &.{},
     };
     try std.testing.expect(validHeader(pol, "chore: add workspace governance"));
@@ -102,6 +103,7 @@ test "branch and tag names" {
         .branch_prefixes = &.{ "cursor/", "feature/" },
         .tag_prefix = "v",
         .runtime_copy_roots = &.{},
+        .recognized_roots = &.{},
         .allowed_edges = &.{},
     };
     try std.testing.expect(validBranch(pol, "main"));

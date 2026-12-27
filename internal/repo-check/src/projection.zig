@@ -20,7 +20,7 @@ pub fn check(
         if (std.mem.eql(u8, mapping.kind, "zig_version")) {
             try checkZigVersion(io, root, gpa, roots, findings);
         } else if (std.mem.eql(u8, mapping.kind, "package_roots")) {
-            try checkPackageRoots(io, root, gpa, roots, findings);
+            try checkPackageRoots(io, root, gpa, roots, pol, findings);
         } else if (std.mem.eql(u8, mapping.kind, "ci_invokes_check")) {
             try checkCi(io, root, gpa, findings);
         } else if (std.mem.eql(u8, mapping.kind, "policy_zig_version")) {
@@ -72,8 +72,18 @@ fn expectZonVersion(
     }
 }
 
-fn checkPackageRoots(io: Io, root: Dir, gpa: Allocator, roots: [][]const u8, findings: *std.ArrayList(text.Finding)) !void {
+fn checkPackageRoots(
+    io: Io,
+    root: Dir,
+    gpa: Allocator,
+    roots: [][]const u8,
+    pol: policy.Policy,
+    findings: *std.ArrayList(text.Finding),
+) !void {
     for (roots) |pkg| {
+        if (!policy.contains(pol.recognized_roots, pkg)) {
+            try text.addFinding(gpa, findings, pkg, "root.list entry is not a recognized package root");
+        }
         if (!fs.isDir(io, root, pkg)) {
             try text.addFinding(gpa, findings, pkg, "root.list entry is not a directory");
         }

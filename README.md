@@ -10,7 +10,9 @@ Phase 1 is in place: root build orchestration, package roots, and `internal/repo
 
 - `apps/qq-bot/`: deployable QQ Bot application
 - `packages/qq-api/`, `packages/deepseek/`, `packages/bot-content/`: reusable libraries
+- `packages/trpg-core/`, `packages/narrative-engine/`, `packages/scenario-pack/`: recognized library roots that land in later changes
 - `internal/repo-check/`: private governance tool, never imported by apps or packages
+- `internal/e2e-sim/`: recognized offline harness root that lands in a later change
 
 ## Requirements
 
