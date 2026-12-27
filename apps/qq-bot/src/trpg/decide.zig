@@ -80,10 +80,8 @@ pub fn decide(
     game: ?*aggregate.Game,
     intent: Intent,
     clock: clock_mod.Clock,
-    rng: *std.Random.DefaultPrng,
     action_char_limit: u32,
 ) !Decision {
-    _ = rng;
     return switch (intent) {
         .roll => |expr| try commitRoll(store, game, expr, clock),
         .submit_action => |action| blk: {
@@ -123,26 +121,22 @@ pub fn commitRoll(
     _ = trpg_core.parseDice(source) catch return .{ .event = .{ .rejected = "invalid dice" } };
 
     if (game) |current| {
-        prepareGame(current, clock) catch |err| switch (err) {
-            error.CharacterCapacity, error.InvalidCharacterId => return err,
-            else => return .{ .event = .{ .rejected = "invalid dice" } },
-        };
+        try prepareGame(current, clock);
     }
+    defer if (game) |current| releaseRetiredRules(current);
     const rules = rulesFor(store, game);
     if (game == null) {
-        ensurePlayable(rules, clock, &.{}) catch return .{ .event = .{ .rejected = "invalid dice" } };
+        try ensurePlayable(rules, clock, &.{});
     }
 
-    const decision = rules.decide(.{ .roll_dice = source }, coreClock(clock), &rules.rng) catch {
-        return .{ .event = .{ .rejected = "invalid dice" } };
-    };
+    const decision = try rules.decide(.{ .roll_dice = source }, coreClock(clock), &rules.rng);
     defer trpg_core.session.freeResult(rules.allocator, decision);
     if (decision.events.len == 0 or decision.events[0].body != .dice_rolled) {
-        return .{ .event = .{ .rejected = "invalid dice" } };
+        return error.InvalidToolProposal;
     }
-    rules.applyEvents(decision.events) catch return .{ .event = .{ .rejected = "invalid dice" } };
+    try rules.applyEvents(decision.events);
 
-    const applied = appliedRoll(rules) orelse return .{ .event = .{ .rejected = "invalid dice" } };
+    const applied = appliedRoll(rules) orelse return error.InvalidToolProposal;
     return .{ .event = .{ .rolled = .{ .expr = applied.expr, .value = applied.value } } };
 }
 
@@ -192,17 +186,39 @@ pub fn commitRound(store: *aggregate.Store, game: *aggregate.Game, clock: clock_
     return applied;
 }
 
+pub fn releaseRetiredRules(game: *aggregate.Game) void {
+    if (game.retired_rules) |*retired| {
+        retired.deinit();
+        game.retired_rules = null;
+    }
+}
+
 pub fn prepareGame(game: *aggregate.Game, clock: clock_mod.Clock) !void {
     try bindCatalog(game);
     if (needsRosterRebuild(game)) {
         const rng_state = game.rules.rngState();
         const allocator = game.rules.allocator;
-        game.rules.deinit();
-        game.rules = initRules(allocator, game.rules_seed);
-        game.rules.restoreRng(rng_state);
-        try bindCatalog(game);
+        var rebuilt = initRules(allocator, 1);
+        rebuilt.restoreRng(rng_state);
+        errdefer rebuilt.deinit();
+        const previous = game.rules;
+        game.rules = rebuilt;
+        bindCatalog(game) catch |err| {
+            game.rules = previous;
+            return err;
+        };
+        releaseRetiredRules(game);
+        game.retired_rules = previous;
     }
-    try ensurePlayable(&game.rules, clock, game.players.items);
+    ensurePlayable(&game.rules, clock, game.players.items) catch |err| {
+        if (game.retired_rules) |previous| {
+            game.rules.deinit();
+            game.rules = previous;
+            game.retired_rules = null;
+            game.rules.catalog.characters = game.rule_defs[0..game.rule_def_len];
+        }
+        return err;
+    };
 }
 
 fn needsRosterRebuild(game: *const aggregate.Game) bool {
@@ -312,7 +328,7 @@ const CheckSpec = struct {
 };
 
 fn checkSpec(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8) !CheckSpec {
-    const matched = matchScenarioCheck(game.scenario_id, action_text);
+    const matched = try matchScenarioCheck(game.scenario_id, action_text);
     return .{
         .target = try checkTarget(game, actor_id, action_text),
         .advantage = matched.advantage,
@@ -323,7 +339,7 @@ fn checkSpec(game: *aggregate.Game, actor_id: []const u8, action_text: []const u
 fn checkTarget(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8) !i16 {
     const actor = actorById(&game.rules, actor_id) orelse return error.UnknownCharacter;
     const def = game.rules.catalog.characters[actor.def_index];
-    const matched = matchScenarioCheck(game.scenario_id, action_text);
+    const matched = try matchScenarioCheck(game.scenario_id, action_text);
     if (matched.attr) |attr| {
         return trpg_core.character.effectiveAttr(def, actor, game.rules.catalog.effects, attr);
     }
@@ -339,28 +355,34 @@ const MatchedCheck = struct {
     disadvantage: bool = false,
 };
 
-fn matchScenarioCheck(scenario_id: []const u8, action_text: []const u8) MatchedCheck {
+pub fn matchScenarioCheck(scenario_id: []const u8, action_text: []const u8) !MatchedCheck {
     const scenario = scenario_pack.scenarioByName(engine.canonicalScenario(scenario_id)) orelse return .{};
     for (scenario.checks) |check| {
         if (action_text.len == 0) break;
         if (!containsIgnoreCase(action_text, check.id) and !containsIgnoreCase(action_text, check.attribute_id)) continue;
         return .{
-            .attr = mapAttribute(check.attribute_id),
+            .attr = try mapAttribute(check.attribute_id),
             .advantage = check.advantage == .advantage,
             .disadvantage = check.advantage == .disadvantage,
         };
     }
+    if (action_text.len == 0) return .{};
+    const book = scenario_pack.rulebookByName(scenario.rulebook_id) orelse return .{};
+    for (book.attributes) |attribute| {
+        if (!containsIgnoreCase(action_text, attribute.id)) continue;
+        return .{ .attr = try mapAttribute(attribute.id) };
+    }
     return .{};
 }
 
-fn mapAttribute(attribute_id: []const u8) ?trpg_core.Attr {
+pub fn mapAttribute(attribute_id: []const u8) !trpg_core.Attr {
     if (std.mem.eql(u8, attribute_id, "might") or std.mem.eql(u8, attribute_id, "strength")) return .strength;
-    if (std.mem.eql(u8, attribute_id, "craft") or std.mem.eql(u8, attribute_id, "dexterity")) return .dexterity;
+    if (std.mem.eql(u8, attribute_id, "agility") or std.mem.eql(u8, attribute_id, "craft") or std.mem.eql(u8, attribute_id, "dexterity")) return .dexterity;
     if (std.mem.eql(u8, attribute_id, "constitution")) return .constitution;
     if (std.mem.eql(u8, attribute_id, "mind") or std.mem.eql(u8, attribute_id, "intelligence")) return .intelligence;
-    if (std.mem.eql(u8, attribute_id, "wisdom")) return .wisdom;
+    if (std.mem.eql(u8, attribute_id, "will") or std.mem.eql(u8, attribute_id, "wisdom")) return .wisdom;
     if (std.mem.eql(u8, attribute_id, "presence") or std.mem.eql(u8, attribute_id, "charisma")) return .charisma;
-    return null;
+    return error.UnknownAttribute;
 }
 
 fn actorById(rules: *const trpg_core.Game, actor_id: []const u8) ?trpg_core.Character {
@@ -416,16 +438,15 @@ fn parseAppliedRoll(payload: []const u8) ?u32 {
 test "decide records dice and rejects trailing garbage" {
     var store = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80);
     defer store.deinit();
-    var rng = std.Random.DefaultPrng.init(1);
     var clock = clock_mod.ManualClock{};
-    const ok = try decide(&store, null, .{ .roll = "1d20" }, clock.clock(), &rng, 80);
+    const ok = try decide(&store, null, .{ .roll = "1d20" }, clock.clock(), 80);
     try std.testing.expect(ok.event == .rolled);
     try std.testing.expectEqualStrings("1d20", store.table_rules.last_roll_expr);
     try std.testing.expect(store.table_rules.last_roll != null);
     const before_phase = store.table_rules.phase;
     const before_rng = store.table_rules.rngState();
     const before_total = store.table_rules.last_roll.?.total;
-    const bad = try decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock(), &rng, 80);
+    const bad = try decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock(), 80);
     try std.testing.expect(bad.event == .rejected);
     try std.testing.expect(store.table_rules.phase == before_phase);
     try std.testing.expectEqual(before_rng.s, store.table_rules.rngState().s);
@@ -438,6 +459,7 @@ test "roll reply and recorded_roll come from the persisted applied event" {
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
     try prepareGame(game, clock.clock());
+    defer releaseRetiredRules(game);
     var preview = game.rules.rng;
     const decided = try game.rules.decide(.{ .roll_dice = "1d20" }, .{ .now_ms = 0 }, &preview);
     defer trpg_core.session.freeResult(game.rules.allocator, decided);
@@ -469,6 +491,7 @@ test "trailing garbage rejects and changes nothing" {
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
     try prepareGame(game, clock.clock());
+    defer releaseRetiredRules(game);
     const phase = game.rules.phase;
     const rng_state = game.rules.rngState();
     const decision = try commitRoll(&store, game, "1d20xyz", clock.clock());
@@ -517,4 +540,30 @@ test "round resolution checks every submitted participant" {
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "host:40:") != null);
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "p2:40:") != null);
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, ":50:") == null);
+}
+
+test "rulebook attributes map and unknown attributes fail" {
+    try std.testing.expectEqual(trpg_core.Attr.strength, try mapAttribute("might"));
+    try std.testing.expectEqual(trpg_core.Attr.dexterity, try mapAttribute("agility"));
+    try std.testing.expectEqual(trpg_core.Attr.intelligence, try mapAttribute("mind"));
+    try std.testing.expectEqual(trpg_core.Attr.wisdom, try mapAttribute("will"));
+    try std.testing.expectEqual(trpg_core.Attr.charisma, try mapAttribute("presence"));
+    try std.testing.expectEqual(trpg_core.Attr.dexterity, try mapAttribute("craft"));
+    try std.testing.expectError(error.UnknownAttribute, mapAttribute("luck"));
+}
+
+test "matched agility and will checks use the mapped attributes" {
+    const agility = try matchScenarioCheck("lantern", "use agility");
+    try std.testing.expectEqual(trpg_core.Attr.dexterity, agility.attr.?);
+    const will = try matchScenarioCheck("lantern", "hold with will");
+    try std.testing.expectEqual(trpg_core.Attr.wisdom, will.attr.?);
+    var store = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(try store.begin(game, clock.clock()));
+    _ = try store.submitAction(game, "host", "use agility", clock.clock());
+    try store.resolve(game, clock.clock());
+    try std.testing.expect(game.committed);
+    try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "host:40:") != null);
 }

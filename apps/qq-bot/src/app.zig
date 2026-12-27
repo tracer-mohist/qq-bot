@@ -102,7 +102,6 @@ pub const App = struct {
     tools: tool_tree.Store,
     crash_point: CrashPoint = .none,
     persist_on_deinit: bool = true,
-    fail_after_resolve: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -216,7 +215,7 @@ pub const App = struct {
             .event_log = &self.event_log,
             .model_calls = &self.model_calls,
             .tools = &self.tools,
-            .fail_after_resolve = self.fail_after_resolve,
+            .crash_point = if (self.crash_point == .after_resolve) .after_resolve else .none,
         };
     }
 
@@ -302,8 +301,7 @@ pub const App = struct {
         try self.recordIntent("model", message.message_id);
         try self.persistNow();
         if (self.crash_point == .after_intent) return error.SimulatedCrash;
-        self.fail_after_resolve = self.crash_point == .after_resolve;
-        self.ctx.fail_after_resolve = self.fail_after_resolve;
+        self.ctx.crash_point = if (self.crash_point == .after_resolve) .after_resolve else .none;
         const reply = router.handle(&self.ctx, message) catch {
             const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
             defer self.allocator.free(fallback);
@@ -357,9 +355,10 @@ pub const App = struct {
         var it = self.games.games.iterator();
         while (it.next()) |entry| {
             const game = entry.value_ptr.*;
+            if (game.paused) continue;
             if (!(game.committed and (game.phase == .resolution or game.phase == .narration))) continue;
             const session = try self.sessions.open(game.channel_key);
-            const reply = try router.finishTimeout(&self.ctx, session, game.channel_key) orelse continue;
+            const reply = try router.finishGameTimeout(&self.ctx, session, game) orelse continue;
             defer self.allocator.free(reply);
             const target = targetFromChannel(game.channel_key, session);
             try self.outbox.enqueue(target, reply);
@@ -371,7 +370,10 @@ pub const App = struct {
     fn drainTimers(self: *App) !void {
         while (self.timers.due(self.clock.clock().nowMs())) |timer| {
             const session = try self.sessions.open(timer.host_key);
-            const reply = try router.finishTimeout(&self.ctx, session, timer.host_key) orelse continue;
+            const reply = if (self.games.getByChannelRound(timer.host_key, timer.round_id)) |game|
+                try router.finishGameTimeout(&self.ctx, session, game) orelse continue
+            else
+                try router.finishTimeout(&self.ctx, session, timer.host_key) orelse continue;
             defer self.allocator.free(reply);
             const target = targetFromChannel(timer.host_key, session);
             try self.outbox.enqueue(target, reply);
@@ -892,4 +894,100 @@ test "restart resumes a committed round that was not narrated" {
     try std.testing.expectEqual(recorded_roll, loaded.recorded_roll);
     try std.testing.expect(loaded.phase == .action_collection);
     try std.testing.expect(loaded.deadline_ms > app.clock.clock().nowMs());
+}
+
+test "restart skips a paused pending round" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var game_key: [16]u8 = undefined;
+    var game_key_len: usize = 0;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        app.mock_model.reply = "The lantern answers.";
+        try app.handleAndReply(groupAppMsg("m-pp-start", "g-pp", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-pp-begin", "g-pp", "host", "/trpg begin"));
+        app.crash_point = .after_resolve;
+        try app.handleAndReply(groupAppMsg("m-pp-act", "g-pp", "host", "look around"));
+        const game = app.games.getByChannel("group:g-pp", null).?;
+        try std.testing.expect(game.committed);
+        try std.testing.expect(game.phase == .narration);
+        game.paused = true;
+        @memcpy(game_key[0..game.key.len], game.key);
+        game_key_len = game.key.len;
+        try app.persistNow();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    const loaded = app.games.get(game_key[0..game_key_len]).?;
+    try std.testing.expect(loaded.paused);
+    try std.testing.expect(loaded.committed);
+    try std.testing.expect(loaded.phase == .narration);
+}
+
+test "restart resumes an inactive pending round on that game" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var pending_key: [16]u8 = undefined;
+    var pending_key_len: usize = 0;
+    var recorded_roll: u32 = 0;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        app.mock_model.reply = "The lantern answers.";
+        try app.handleAndReply(groupAppMsg("m-ip-start", "g-ip", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-ip-begin", "g-ip", "host", "/trpg begin"));
+        app.crash_point = .after_resolve;
+        try app.handleAndReply(groupAppMsg("m-ip-act", "g-ip", "host", "look around"));
+        const pending = app.games.getByChannel("group:g-ip", null).?;
+        try std.testing.expect(pending.committed);
+        recorded_roll = pending.recorded_roll;
+        @memcpy(pending_key[0..pending.key.len], pending.key);
+        pending_key_len = pending.key.len;
+        app.crash_point = .none;
+        try app.handleAndReply(groupAppMsg("m-ip-start-b", "g-ip", "host", "/trpg start lantern"));
+        const active = app.games.getByChannel("group:g-ip", null).?;
+        try std.testing.expect(!std.mem.eql(u8, active.key, pending.key));
+        try std.testing.expect(pending.phase == .narration);
+        try app.persistNow();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    const resumed = app.games.get(pending_key[0..pending_key_len]).?;
+    try std.testing.expectEqual(recorded_roll, resumed.recorded_roll);
+    try std.testing.expect(resumed.phase == .action_collection);
+    try std.testing.expect(resumed.deadline_ms > app.clock.clock().nowMs());
+    const lobby = app.games.getByChannel("group:g-ip", null).?;
+    try std.testing.expect(lobby.phase == .lobby);
+}
+
+test "roll on the app path keeps invalid dice distinct from roster errors" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try app.handleAndReply(groupAppMsg("m-ar-start", "g-ar", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-ar-bad", "g-ar", "host", "/roll 1d20xyz"));
+    try std.testing.expectEqualStrings("invalid dice", app.mock_qq.sends.items[app.mock_qq.sends.items.len - 1].content);
+    const game = app.games.getByChannel("group:g-ar", null).?;
+    var long_id: [65]u8 = undefined;
+    @memset(&long_id, 'x');
+    try game.players.append(app.allocator, .{ .id = try app.allocator.dupe(u8, &long_id) });
+    try app.handleAndReply(groupAppMsg("m-ar-roster", "g-ar", "host", "/roll 1d20"));
+    const roster_reply = app.mock_qq.sends.items[app.mock_qq.sends.items.len - 1].content;
+    try std.testing.expect(!std.mem.eql(u8, roster_reply, "invalid dice"));
+    const bad = game.players.pop().?;
+    app.allocator.free(bad.id);
 }

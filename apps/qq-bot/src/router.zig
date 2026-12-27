@@ -37,7 +37,12 @@ pub const Context = struct {
     event_log: ?*log_mod.Log = null,
     model_calls: *u32,
     tools: ?*tool_tree.Store = null,
-    fail_after_resolve: bool = false,
+    crash_point: CrashPoint = .none,
+};
+
+pub const CrashPoint = enum {
+    none,
+    after_resolve,
 };
 
 pub fn handle(ctx: *Context, message: ports.InboundMessage) ![]u8 {
@@ -135,8 +140,17 @@ fn trpgCommand(
     }
     if (std.mem.eql(u8, parsed.name, "begin")) {
         if (!std.mem.eql(u8, game.host_id, actor)) return ctx.allocator.dupe(u8, "host only");
-        if (!try ctx.games.begin(game, ctx.clock)) return ctx.allocator.dupe(u8, "cannot begin");
-        _ = try ctx.timers.arm(key, game.deadline_ms, game.round_id);
+        const next_round = game.round_id + 1;
+        const next_deadline = ctx.clock.nowMs() + ctx.games.action_timeout_ms;
+        _ = try ctx.timers.arm(key, next_deadline, next_round);
+        const began = ctx.games.begin(game, ctx.clock) catch |err| {
+            ctx.timers.cancel(key, next_round);
+            return err;
+        };
+        if (!began) {
+            ctx.timers.cancel(key, next_round);
+            return ctx.allocator.dupe(u8, "cannot begin");
+        }
         ctx.sessions.checkpoint(conv);
         return ctx.allocator.dupe(u8, "collecting");
     }
@@ -232,7 +246,10 @@ fn applyNav(
             if (checkpoint_id != 0 and !conv.tree.isCheckpoint(checkpoint_id)) {
                 return ctx.allocator.dupe(u8, "need checkpoint");
             }
-            const forked = try ctx.games.forkFrom(game, actor);
+            const forked = ctx.games.forkFrom(game, actor) catch |err| switch (err) {
+                error.PendingRound => return ctx.allocator.dupe(u8, "cannot fork"),
+                else => |e| return e,
+            };
             try ctx.sessions.recordActiveGame(conv, forked.key);
             ctx.sessions.checkpoint(conv);
             return std.fmt.allocPrint(ctx.allocator, "forked {s}", .{forked.key});
@@ -281,13 +298,23 @@ fn expireIfNeeded(ctx: *Context, conv: *session_mod.Session, key: []const u8) !v
 
 pub fn finishTimeout(ctx: *Context, conv: *session_mod.Session, key: []const u8) !?[]u8 {
     const game = ctx.games.getByChannel(key, conv.active_game_id) orelse return null;
+    return finishGameTimeout(ctx, conv, game);
+}
+
+pub fn finishGameTimeout(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game) !?[]u8 {
+    if (game.paused) {
+        if (game.phase == .action_collection or pendingNarration(game)) {
+            _ = try ctx.timers.arm(game.channel_key, game.deadline_ms, game.round_id);
+        }
+        return null;
+    }
     if (pendingNarration(game)) return try finishRound(ctx, conv, game);
     if (!aggregate.Store.timeoutDue(game, ctx.clock)) return null;
     return try finishRound(ctx, conv, game);
 }
 
 fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game) ![]u8 {
-    ctx.timers.cancel(game.channel_key, game.round_id);
+    const previous_round = game.round_id;
     const turn_key = try deliberation_mod.turnKey(ctx.allocator, game.channel_key, game.key, "round");
     defer ctx.allocator.free(turn_key);
     try recordDeliberation(ctx, conv, turn_key, .observe, game.last_resolution);
@@ -305,14 +332,19 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
         try ctx.games.interpret(game, ctx.model);
     }
     if (!game.committed) try ctx.games.resolve(game, ctx.clock);
-    if (ctx.fail_after_resolve) return error.SimulatedCrash;
-    const reply = try ctx.games.narrate(game, ctx.engines, ctx.model, ctx.clock);
+    if (ctx.crash_point == .after_resolve) return error.SimulatedCrash;
+    const reply = try ctx.games.narrate(game, ctx.engines, ctx.model);
     errdefer ctx.allocator.free(reply);
     try recordDeliberation(ctx, conv, turn_key, .narration_plan, reply);
     try ctx.sessions.appendAssistant(conv, reply);
     ctx.sessions.checkpoint(conv);
-    if (game.phase == .narration) ctx.games.openLiveCollection(game, ctx.clock);
-    if (game.phase != .ending) {
+    if (game.phase == .narration) {
+        const next_deadline = ctx.clock.nowMs() + ctx.games.action_timeout_ms;
+        const next_round = game.round_id + 1;
+        _ = try ctx.timers.arm(game.channel_key, next_deadline, next_round);
+        ctx.games.openLiveCollection(game, ctx.clock);
+        ctx.timers.cancel(game.channel_key, previous_round);
+    } else if (game.phase == .action_collection) {
         _ = try ctx.timers.arm(game.channel_key, game.deadline_ms, game.round_id);
     }
     return reply;
@@ -339,9 +371,9 @@ fn recordDeliberation(
 fn rollTool(ctx: *Context, channel_key: []const u8, expr: []const u8) ![]u8 {
     const game = ctx.games.getByChannel(channel_key, null);
     const decision = if (ctx.tools) |tools|
-        try tool_tree.proposeDice(tools, ctx.games, game, expr, ctx.clock, &ctx.games.prng)
+        try tool_tree.proposeDice(tools, ctx.games, game, expr, ctx.clock)
     else
-        try decide_mod.decide(ctx.games, game, .{ .roll = expr }, ctx.clock, &ctx.games.prng, ctx.games.action_char_limit);
+        try decide_mod.decide(ctx.games, game, .{ .roll = expr }, ctx.clock, ctx.games.action_char_limit);
     decide_mod.apply(game, decision.event);
     if (ctx.event_log) |event_log| {
         _ = try event_log.append("tool_intent", expr);
@@ -797,14 +829,14 @@ test "failed finishRound resumes narration without rerolling" {
     try startCollectingGroup(&harness, "g-resume", "host", "p2");
     const first = try handle(&harness.ctx, groupMsg("m-resume-a", "g-resume", "host", "look around"));
     defer harness.allocator.free(first);
-    harness.ctx.fail_after_resolve = true;
+    harness.ctx.crash_point = .after_resolve;
     try std.testing.expectError(error.SimulatedCrash, handle(&harness.ctx, groupMsg("m-resume-b", "g-resume", "p2", "check the oil")));
     const stuck = harness.games.getByChannel("group:g-resume", null).?;
     try std.testing.expect(stuck.committed);
     try std.testing.expect(stuck.phase == .narration);
     const roll = stuck.recorded_roll;
     const rng_state = stuck.rules.rngState();
-    harness.ctx.fail_after_resolve = false;
+    harness.ctx.crash_point = .none;
     const resumed = try handle(&harness.ctx, groupMsg("m-resume-c", "g-resume", "host", "keep going"));
     defer harness.allocator.free(resumed);
     try std.testing.expectEqualStrings("The lantern answers.", resumed);
@@ -816,4 +848,89 @@ test "failed finishRound resumes narration without rerolling" {
     const later = try handle(&harness.ctx, groupMsg("m-resume-d", "g-resume", "host", "wait here"));
     defer harness.allocator.free(later);
     try std.testing.expectEqualStrings("action recorded", later);
+}
+
+fn liveTimerArmed(harness: *TestHarness, channel_key: []const u8, round_id: u32) bool {
+    for (harness.timers.timers.items) |timer| {
+        if (!timer.fired and timer.round_id == round_id and std.mem.eql(u8, timer.host_key, channel_key)) return true;
+    }
+    return false;
+}
+
+test "fork during pending narration is rejected" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try startCollectingGroup(&harness, "g-fork-pending", "host", "p2");
+    harness.ctx.crash_point = .after_resolve;
+    const first = try handle(&harness.ctx, groupMsg("m-fp-a", "g-fork-pending", "host", "look around"));
+    defer harness.allocator.free(first);
+    try std.testing.expectError(error.SimulatedCrash, handle(&harness.ctx, groupMsg("m-fp-b", "g-fork-pending", "p2", "check the oil")));
+    harness.ctx.crash_point = .none;
+    const pending = harness.games.getByChannel("group:g-fork-pending", null).?;
+    try std.testing.expect(pending.committed);
+    try std.testing.expect(pending.phase == .narration);
+    const asked = try handle(&harness.ctx, groupMsg("m-fp-fork", "g-fork-pending", "host", "/trpg fork 0"));
+    defer harness.allocator.free(asked);
+    try std.testing.expectEqualStrings("confirm required", asked);
+    const rejected = try handle(&harness.ctx, groupMsg("m-fp-confirm", "g-fork-pending", "host", "/trpg confirm"));
+    defer harness.allocator.free(rejected);
+    try std.testing.expectEqualStrings("cannot fork", rejected);
+    try std.testing.expect(pending.phase == .narration);
+    try std.testing.expect(!pending.paused);
+}
+
+test "failed resolve keeps the collection timer armed" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try startCollectingGroup(&harness, "g-timer", "host", "p2");
+    const game = harness.games.getByChannel("group:g-timer", null).?;
+    try std.testing.expect(liveTimerArmed(&harness, "group:g-timer", game.round_id));
+    var long_id: [65]u8 = undefined;
+    @memset(&long_id, 'x');
+    try game.players.append(harness.allocator, .{ .id = try harness.allocator.dupe(u8, &long_id) });
+    harness.clock.advance(60_000);
+    try std.testing.expectError(error.InvalidCharacterId, handle(&harness.ctx, groupMsg("m-timer-late", "g-timer", "host", "look around")));
+    try std.testing.expect(game.phase == .action_collection);
+    try std.testing.expect(!game.committed);
+    try std.testing.expect(liveTimerArmed(&harness, "group:g-timer", game.round_id));
+    const bad = game.players.pop().?;
+    harness.allocator.free(bad.id);
+}
+
+test "failed timer arm leaves narration pending" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    harness.model_mock.reply = "The lantern answers.";
+    try startCollectingGroup(&harness, "g-arm", "host", "p2");
+    const first = try handle(&harness.ctx, groupMsg("m-arm-a", "g-arm", "host", "look around"));
+    defer harness.allocator.free(first);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    harness.timers.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, handle(&harness.ctx, groupMsg("m-arm-b", "g-arm", "p2", "check the oil")));
+    harness.timers.allocator = std.testing.allocator;
+    const game = harness.games.getByChannel("group:g-arm", null).?;
+    try std.testing.expect(game.committed);
+    try std.testing.expect(game.phase == .narration);
+    try std.testing.expect(liveTimerArmed(&harness, "group:g-arm", game.round_id));
+}
+
+test "roll propagates roster errors instead of invalid dice" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const started = try handle(&harness.ctx, groupMsg("m-roll-bad-start", "g-roll-bad", "host", "/trpg start lantern"));
+    defer harness.allocator.free(started);
+    const game = harness.games.getByChannel("group:g-roll-bad", null).?;
+    var long_id: [65]u8 = undefined;
+    @memset(&long_id, 'x');
+    try game.players.append(harness.allocator, .{ .id = try harness.allocator.dupe(u8, &long_id) });
+    try std.testing.expectError(error.InvalidCharacterId, handle(&harness.ctx, groupMsg("m-roll-bad", "g-roll-bad", "host", "/roll 1d20")));
+    const bad = game.players.pop().?;
+    harness.allocator.free(bad.id);
+    const invalid = try handle(&harness.ctx, groupMsg("m-roll-invalid", "g-roll-bad", "host", "/roll 1d20xyz"));
+    defer harness.allocator.free(invalid);
+    try std.testing.expectEqualStrings("invalid dice", invalid);
 }
