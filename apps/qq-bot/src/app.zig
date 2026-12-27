@@ -313,17 +313,23 @@ pub const App = struct {
         try self.persistNow();
         if (self.crash_point == .after_intent) return error.SimulatedCrash;
         self.ctx.crash_after_resolve = self.crash_point == .after_resolve;
-        self.settleDue(message) catch {
-            const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
-            defer self.allocator.free(fallback);
-            try self.commitAndSend(message, keys, fallback);
-            return;
+        self.settleDue(message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
+                defer self.allocator.free(fallback);
+                try self.commitAndSend(message, keys, fallback);
+                return;
+            },
         };
-        const reply = router.handle(&self.ctx, message) catch {
-            const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
-            defer self.allocator.free(fallback);
-            try self.commitAndSend(message, keys, fallback);
-            return;
+        const reply = router.handle(&self.ctx, message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
+                defer self.allocator.free(fallback);
+                try self.commitAndSend(message, keys, fallback);
+                return;
+            },
         };
         defer self.allocator.free(reply);
         try self.commitAndSend(message, keys, reply);

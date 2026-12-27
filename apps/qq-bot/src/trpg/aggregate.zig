@@ -324,7 +324,10 @@ pub const Store = struct {
             const narrated = model.complete(self.allocator, .{
                 .system_text = "Narrate only the committed result.",
                 .messages = &.{.{ .role = .user, .content = game.last_resolution }},
-            }) catch null;
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
             if (narrated) |text| {
                 defer self.allocator.free(text);
                 if (text.len > 0) {
@@ -895,6 +898,16 @@ test "empty or failed model narration still opens a future collection window" {
     defer std.testing.allocator.free(failed_reply);
     try std.testing.expect(failed_reply.len > 0);
     try std.testing.expect(failed_game.deadline_ms > clock.clock().nowMs());
+
+    const oom_game = try store.start("group:oom", "lantern", "host", "gate");
+    try std.testing.expect(try store.begin(oom_game, clock.clock()));
+    var oom_model = NarrateModel{ .fail = error.OutOfMemory };
+    _ = try store.submitAction(oom_game, oom_game.host_id, "open the gate", clock.clock());
+    try store.resolve(oom_game, clock.clock());
+    var live: @import("engine.zig").Live = .{};
+    try std.testing.expectError(error.OutOfMemory, store.narrate(oom_game, live.engines(), oom_model.model()));
+    try std.testing.expect(oom_game.recorded_narration.len == 0);
+    try std.testing.expect(oom_game.phase == .narration);
 }
 
 test "recorded narration replay keeps the committed narration without rerolling" {

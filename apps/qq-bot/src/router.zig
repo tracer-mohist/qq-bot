@@ -227,7 +227,7 @@ fn applyNav(
     };
     switch (kind) {
         .fork => {
-            const checkpoint_id = std.fmt.parseInt(u64, target, 10) catch 0;
+            const checkpoint_id = std.fmt.parseInt(u64, target, 10) catch return ctx.allocator.dupe(u8, "need checkpoint");
             if (checkpoint_id != 0 and !conv.tree.isCheckpoint(checkpoint_id)) {
                 return ctx.allocator.dupe(u8, "need checkpoint");
             }

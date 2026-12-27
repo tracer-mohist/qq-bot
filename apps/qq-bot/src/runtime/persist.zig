@@ -51,7 +51,10 @@ pub fn saveAtomic(io: Io, dir_path: []const u8, bytes: []const u8) !void {
     const written = try dir.readFileAlloc(io, "snapshot.json", std.heap.page_allocator, .limited(4 * 1024 * 1024));
     defer std.heap.page_allocator.free(written);
     _ = decodeSnapshot(written) catch {
-        dir.copyFile("snapshot.prev", dir, "snapshot.json", io, .{ .replace = true }) catch {};
+        dir.copyFile("snapshot.prev", dir, "snapshot.json", io, .{ .replace = true }) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
         return error.CorruptSnapshot;
     };
 }

@@ -178,7 +178,10 @@ fn readFixture(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     for (candidates) |dir| {
         const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name });
         defer allocator.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch continue;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         return bytes;
     }
     return error.FixtureNotFound;

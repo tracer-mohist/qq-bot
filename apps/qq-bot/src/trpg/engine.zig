@@ -45,19 +45,19 @@ fn advance(_: *anyopaque, allocator: Allocator, request: ports.NarrativeRequest)
     const location = scenario_pack.lookupLocation(scenario.id, next, .public);
     const scene_text = if (location) |view| view.body else scenario.summary;
 
-    var session = openSession(allocator, scenario, request.scene_id) catch {
-        const reply = if (request.last_roll.len > 0)
-            try std.fmt.allocPrint(allocator, "[{s}] {s} ({s})", .{ next, scene_text, request.last_roll })
-        else
-            try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ next, scene_text });
-        return .{ .scene_id = try allocator.dupe(u8, next), .reply = reply };
+    var session = openSession(allocator, scenario, request.scene_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const reply = if (request.last_roll.len > 0)
+                try std.fmt.allocPrint(allocator, "[{s}] {s} ({s})", .{ next, scene_text, request.last_roll })
+            else
+                try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ next, scene_text });
+            return .{ .scene_id = try allocator.dupe(u8, next), .reply = reply };
+        },
     };
     defer session.deinit();
 
-    var trace = narrative_engine.deliberation.run(&session, allocator, .{ .world = .{ .location = .{ .id = next } } }) catch null;
-    defer if (trace) |*value| value.deinit(allocator);
-
-    const narrated = narrative_engine.fallbackNarration(&session, allocator) catch try allocator.dupe(u8, scene_text);
+    const narrated = try narrative_engine.fallbackNarration(&session, allocator);
     defer allocator.free(narrated);
     const reply = if (request.last_roll.len > 0)
         try std.fmt.allocPrint(allocator, "[{s}] {s} ({s})", .{ next, narrated, request.last_roll })
