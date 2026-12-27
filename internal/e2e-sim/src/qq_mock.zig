@@ -19,6 +19,7 @@ pub const Reply = struct {
     target_openid: []u8,
     content: []u8,
     msg_id: []u8,
+    msg_seq: i32,
 };
 
 pub const Mock = struct {
@@ -39,6 +40,7 @@ pub const Mock = struct {
     replies: std.ArrayList(Reply) = .empty,
     seen_auth: std.atomic.Value(bool) = .init(false),
     heartbeat_acks: std.atomic.Value(u32) = .init(0),
+    wake_requested: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(std.Thread) = .empty,
 
     pub fn start(allocator: Allocator, io: Io) !Mock {
@@ -108,6 +110,16 @@ pub const Mock = struct {
         try self.sendDispatch(payload);
     }
 
+    pub fn wakeGateway(self: *Mock) void {
+        self.wake_requested.store(true, .seq_cst);
+        self.mutex.lockUncancelable(self.io);
+        const ws = self.ws;
+        self.mutex.unlock(self.io);
+        if (ws) |socket| {
+            socket.writeMessage(&.{}, .ping) catch {};
+        }
+    }
+
     pub fn dropWebsocket(self: *Mock) void {
         self.drop_ws.store(true, .seq_cst);
         self.ws_connected.store(false, .seq_cst);
@@ -130,6 +142,20 @@ pub const Mock = struct {
         defer self.mutex.unlock(self.io);
         if (self.replies.items.len == 0) return null;
         return self.replies.items[self.replies.items.len - 1].content;
+    }
+
+    pub fn lastReplySeq(self: *Mock) ?i32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.replies.items.len == 0) return null;
+        return self.replies.items[self.replies.items.len - 1].msg_seq;
+    }
+
+    pub fn replySeqAt(self: *Mock, index: usize) ?i32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (index >= self.replies.items.len) return null;
+        return self.replies.items[index].msg_seq;
     }
 
     fn nextSeq(self: *Mock) i64 {
@@ -253,6 +279,7 @@ fn recordReply(
     const ReplyBody = struct {
         content: []const u8 = "",
         msg_id: []const u8 = "",
+        msg_seq: i32 = 0,
     };
     var parsed = std.json.parseFromSlice(ReplyBody, mock.allocator, body, .{
         .ignore_unknown_fields = true,
@@ -263,13 +290,17 @@ fn recordReply(
     defer parsed.deinit();
 
     mock.mutex.lockUncancelable(mock.io);
-    defer mock.mutex.unlock(mock.io);
-    try mock.replies.append(mock.allocator, .{
+    mock.replies.append(mock.allocator, .{
         .channel = channel,
         .target_openid = try mock.allocator.dupe(u8, openid),
         .content = try mock.allocator.dupe(u8, parsed.value.content),
         .msg_id = try mock.allocator.dupe(u8, parsed.value.msg_id),
-    });
+        .msg_seq = parsed.value.msg_seq,
+    }) catch |err| {
+        mock.mutex.unlock(mock.io);
+        return err;
+    };
+    mock.mutex.unlock(mock.io);
     try net.respondJson(request, .ok, "{\"id\":\"ROBOT1.0_ok\",\"timestamp\":\"2026-07-21T10:30:00+08:00\"}");
 }
 
@@ -290,10 +321,19 @@ fn serveWebsocket(mock: *Mock, stream: Io.net.Stream, ws: *std.http.Server.WebSo
         mock.ws_connected.store(false, .seq_cst);
     }
 
-    try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}", .text); // matches qq-api gateway_hello fixture shape
+    // Short interval so Gateway.run can join the heartbeat thread after close 4914.
+    try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":100}}", .text);
 
     while (!mock.stop.load(.seq_cst) and !mock.drop_ws.load(.seq_cst)) {
+        if (mock.wake_requested.load(.seq_cst)) {
+            ws.writeMessage("{\"op\":11}", .text) catch {};
+            return;
+        }
         const message = ws.readSmallMessage() catch return;
+        if (mock.wake_requested.load(.seq_cst)) {
+            ws.writeMessage("{\"op\":11}", .text) catch {};
+            return;
+        }
         if (message.opcode != .text) continue;
         try handleGatewayPayload(mock, ws, message.data);
     }

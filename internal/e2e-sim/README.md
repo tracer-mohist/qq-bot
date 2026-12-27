@@ -6,14 +6,13 @@ Private offline harness for qq-bot. It is never imported by `apps/` or `packages
 
 - Loopback mock of the QQ Gateway WebSocket and REST surface
 - Loopback mock of DeepSeek Chat Completions in JSON and SSE modes
-- Virtual clock, scripted model responses, and mock QQ events
+- The real `apps/qq-bot` runtime, pointed at those loopback bases
 - Full-loop tests for C2C routing, TRPG/narrative turns, DeepSeek, and QQ replies
-- Reconnects, duplicate events, action versus timeout races, model failures, corrupt saves, and leak checks
-- Interaction-tree history view, checkpoint fork, host-only group fork confirmation, and visibility filtering
-- Durable replay, intent recovery, `msg_seq` reuse, stale timers, webhook signature fixtures, and C2C/group isolation
-- Crash restart from persisted snapshot and journal, dedup after restart, journal replay with zero rerolls, and interaction-tree replay
+- Crash restart, duplicate inbound after restart, journal replay, and stored `msg_seq` retry against real app persistence
+- `/roll` and tool commits through the real app, which uses `trpg-core` decide and apply
+- Restart checks that a completed roll is not rerolled and a completed deliberation does not call the model again
 
-Runtime packages on this branch may still be stubs. The harness then uses local fixture adapters. Reconcile those adapters with the published package APIs after the owning packages land.
+The harness binds only `127.0.0.1`. Dummy local credentials are used. Live QQ and DeepSeek behavior is `UNVERIFIED`.
 
 ## Verify
 
@@ -30,4 +29,4 @@ From this directory:
 zig build test
 ```
 
-Live QQ and DeepSeek behavior is `UNVERIFIED`. This harness must not call live endpoints.
+This harness must not call live endpoints.

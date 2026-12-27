@@ -1,7 +1,7 @@
-//! Virtual clock for offline end-to-end tests.
+//! Virtual clock for harness-local timeout arithmetic.
 //!
-//! Timeouts, reconnect backoff, and round collection windows advance only when
-//! a test moves this clock. Wall time is never required.
+//! The real `apps/qq-bot` runtime uses its own wall clock. This clock stays
+//! available for mock-side deadline checks that must not wait on wall time.
 
 const std = @import("std");
 

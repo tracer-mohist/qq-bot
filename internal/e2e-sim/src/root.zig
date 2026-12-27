@@ -1,8 +1,8 @@
 //! Offline end-to-end harness for qq-bot.
 //!
 //! This package owns loopback QQ Gateway/REST mocks, a scripted DeepSeek
-//! mock, a virtual clock, and full-loop tests. Runtime packages and
-//! apps/qq-bot must not import this module.
+//! mock, and full-loop tests against the real `apps/qq-bot` runtime.
+//! Runtime packages and apps/qq-bot must not import this module.
 //!
 //! Live QQ and DeepSeek behavior is UNVERIFIED. Tests bind 127.0.0.1 only.
 
@@ -12,8 +12,6 @@ pub const clock = @import("clock.zig");
 pub const net = @import("net.zig");
 pub const qq_mock = @import("qq_mock.zig");
 pub const deepseek_mock = @import("deepseek_mock.zig");
-pub const fixture = @import("fixture.zig");
-pub const history = @import("history.zig");
 pub const webhook = @import("webhook.zig");
 pub const harness = @import("harness.zig");
 
@@ -25,13 +23,11 @@ test {
     _ = net;
     _ = qq_mock;
     _ = deepseek_mock;
-    _ = fixture;
-    _ = history;
     _ = webhook;
     _ = harness;
 }
 
-test "foundation runtime packages remain importable stubs or later APIs" {
+test "real runtime packages and the qq-bot app stay importable" {
     const qq_api = @import("qq_api");
     const deepseek_pkg = @import("deepseek");
     const bot_content = @import("bot_content");
@@ -45,7 +41,8 @@ test "foundation runtime packages remain importable stubs or later APIs" {
     if (@hasDecl(bot_content, "package_name")) {
         try std.testing.expectEqualStrings("bot-content", bot_content.package_name);
     }
-    _ = qq_bot;
+    try std.testing.expect(@hasDecl(qq_bot, "app"));
+    try std.testing.expect(@hasDecl(qq_bot.app, "App"));
     try std.testing.expect(live_behavior_unverified);
 }
 

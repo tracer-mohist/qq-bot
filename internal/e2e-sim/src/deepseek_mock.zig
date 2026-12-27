@@ -29,6 +29,7 @@ pub const Mock = struct {
     requests: std.ArrayList([]u8) = .empty,
     calls: std.atomic.Value(u32) = .init(0),
     saw_auth: std.atomic.Value(bool) = .init(false),
+    workers: std.ArrayList(std.Thread) = .empty,
 
     pub fn start(allocator: Allocator, io: Io) !Mock {
         return .{
@@ -53,6 +54,8 @@ pub const Mock = struct {
             thread.join();
         }
         self.mutex.lockUncancelable(self.io);
+        for (self.workers.items) |worker| worker.join();
+        self.workers.deinit(self.allocator);
         self.scripts.deinit(self.allocator);
         for (self.requests.items) |body| self.allocator.free(body);
         self.requests.deinit(self.allocator);
@@ -96,10 +99,27 @@ fn unblock(mock: *Mock) void {
 fn serveLoop(mock: *Mock) void {
     while (!mock.stop.load(.seq_cst)) {
         const stream = mock.server.accept(mock.io) catch return;
-        defer stream.close(mock.io);
-        if (mock.stop.load(.seq_cst)) return;
-        handleConnection(mock, stream) catch {};
+        if (mock.stop.load(.seq_cst)) {
+            stream.close(mock.io);
+            return;
+        }
+        const worker = std.Thread.spawn(.{}, handleOwned, .{ mock, stream }) catch {
+            stream.close(mock.io);
+            continue;
+        };
+        mock.mutex.lockUncancelable(mock.io);
+        mock.workers.append(mock.allocator, worker) catch {
+            mock.mutex.unlock(mock.io);
+            worker.join();
+            continue;
+        };
+        mock.mutex.unlock(mock.io);
     }
+}
+
+fn handleOwned(mock: *Mock, stream: Io.net.Stream) void {
+    defer stream.close(mock.io);
+    handleConnection(mock, stream) catch {};
 }
 
 fn handleConnection(mock: *Mock, stream: Io.net.Stream) !void {
@@ -109,47 +129,72 @@ fn handleConnection(mock: *Mock, stream: Io.net.Stream) !void {
     var writer = stream.writer(mock.io, &send_buffer);
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
 
-    var request = try http_server.receiveHead();
-    if (net.headerValue(&request, "authorization")) |auth| {
-        if (std.mem.indexOf(u8, auth, dummy_token) != null) mock.saw_auth.store(true, .seq_cst);
-    }
+    while (!mock.stop.load(.seq_cst)) {
+        var request = http_server.receiveHead() catch return;
+        const method = request.head.method;
+        var target_buf: [256]u8 = undefined;
+        if (request.head.target.len > target_buf.len) return;
+        @memcpy(target_buf[0..request.head.target.len], request.head.target);
+        const target = target_buf[0..request.head.target.len];
+        if (net.headerValue(&request, "authorization")) |auth| {
+            if (std.mem.indexOf(u8, auth, dummy_token) != null) mock.saw_auth.store(true, .seq_cst);
+        }
 
-    const body = try net.readBody(mock.allocator, &request);
-    defer mock.allocator.free(body);
-    mock.mutex.lockUncancelable(mock.io);
-    try mock.requests.append(mock.allocator, try mock.allocator.dupe(u8, body));
-    mock.mutex.unlock(mock.io);
-    _ = mock.calls.fetchAdd(1, .seq_cst);
+        const body = try net.readBody(mock.allocator, &request);
+        mock.mutex.lockUncancelable(mock.io);
+        mock.requests.append(mock.allocator, mock.allocator.dupe(u8, body) catch {
+            mock.mutex.unlock(mock.io);
+            mock.allocator.free(body);
+            return;
+        }) catch {
+            mock.mutex.unlock(mock.io);
+            mock.allocator.free(body);
+            return;
+        };
+        mock.mutex.unlock(mock.io);
+        _ = mock.calls.fetchAdd(1, .seq_cst);
 
-    if (request.head.method != .POST or !std.mem.eql(u8, request.head.target, "/chat/completions")) {
-        try net.respondJson(&request, .not_found, "{\"error\":{\"message\":\"not found\"}}");
-        return;
-    }
+        if (method != .POST or !isChatCompletions(target)) {
+            try net.respondJson(&request, .not_found, "{\"error\":{\"message\":\"not found\"}}");
+            continue;
+        }
 
-    const stream_mode = std.mem.indexOf(u8, body, "\"stream\":true") != null;
-    const script = mock.nextScript();
-    switch (script) {
-        .http_error => |status| {
-            try net.respondJson(&request, status, "{\"error\":{\"message\":\"scripted failure\"}}");
-        },
-        .invalid_json => {
-            try request.respond("{not-json", .{
-                .status = .ok,
-                .keep_alive = false,
-                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-            });
-        },
-        .json => |text| {
-            if (stream_mode) {
-                try writeSse(&request, &.{text});
-            } else {
-                const payload = try jsonCompletion(mock.allocator, text);
-                defer mock.allocator.free(payload);
-                try net.respondJson(&request, .ok, payload);
-            }
-        },
-        .sse => |chunks| try writeSse(&request, chunks),
+        const stream_mode = std.mem.indexOf(u8, body, "\"stream\":true") != null;
+        const script = mock.nextScript();
+        switch (script) {
+            .http_error => |status| {
+                try net.respondJson(&request, status, "{\"error\":{\"message\":\"scripted failure\"}}");
+            },
+            .invalid_json => {
+                try request.respond("{not-json", .{
+                    .status = .ok,
+                    .keep_alive = false,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
+            },
+            .json => |text| {
+                if (stream_mode) {
+                    try writeSse(&request, &.{text});
+                } else {
+                    const payload = try jsonCompletion(mock.allocator, text);
+                    defer mock.allocator.free(payload);
+                    try net.respondJson(&request, .ok, payload);
+                }
+            },
+            .sse => |chunks| try writeSse(&request, chunks),
+        }
+        mock.allocator.free(body);
     }
+}
+
+fn isChatCompletions(target: []const u8) bool {
+    const path = if (std.mem.indexOf(u8, target, "://")) |_| blk: {
+        const after_scheme = target[(std.mem.indexOf(u8, target, "://").? + 3)..];
+        const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return false;
+        break :blk after_scheme[slash..];
+    } else target;
+    const trimmed = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+    return std.mem.eql(u8, trimmed, "/chat/completions");
 }
 
 fn jsonCompletion(allocator: Allocator, text: []const u8) ![]u8 {
