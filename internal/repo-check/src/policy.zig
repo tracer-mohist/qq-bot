@@ -23,6 +23,17 @@ pub const Policy = struct {
     runtime_copy_roots: []const []const u8,
     recognized_roots: []const []const u8,
     allowed_edges: []const Edge,
+    fanout_target: u32 = 7,
+    concept_target: u32 = 7,
+    concept_review: u32 = 7,
+    concept_limit: u32 = 9,
+    concept_hard_fail: bool = false,
+    review_fails_lint: bool = false,
+    tree_child_limit: u32 = 7,
+    concept_flag: u32 = 7,
+    tree_files: []const []const u8 = &.{},
+    root_visible_allow: []const []const u8 = &.{},
+    forbidden_dir_names: []const []const u8 = &.{},
 };
 
 pub const Mapping = struct {

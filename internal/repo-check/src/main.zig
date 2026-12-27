@@ -43,8 +43,9 @@ pub fn main(init: std.process.Init) !u8 {
     var findings: std.ArrayList(text.Finding) = .empty;
     defer freeFindings(gpa, &findings);
 
+    var review_fails_lint = false;
     if (std.mem.eql(u8, command, "lint")) {
-        try runLint(io, root, gpa, arena, &findings);
+        review_fails_lint = try runLint(io, root, gpa, arena, &findings);
     } else if (std.mem.eql(u8, command, "git-check")) {
         try runGitCheck(io, root, gpa, arena, init, &findings);
     } else if (std.mem.eql(u8, command, "commit-msg")) {
@@ -69,19 +70,19 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
 
-    if (findings.items.len == 0) {
+    for (findings.items) |finding| {
+        try stderr.print("{s}: {s}\n", .{ finding.path, finding.message });
+    }
+    if (findings.items.len > 0) try stderr.flush();
+    if (!text.hasBlocking(findings.items, review_fails_lint)) {
         try stdout.print("{s} ok\n", .{command});
         try stdout.flush();
         return 0;
     }
-    for (findings.items) |finding| {
-        try stderr.print("{s}: {s}\n", .{ finding.path, finding.message });
-    }
-    try stderr.flush();
     return 1;
 }
 
-fn runLint(io: Io, root: Dir, gpa: std.mem.Allocator, arena: std.mem.Allocator, findings: *std.ArrayList(text.Finding)) !void {
+fn runLint(io: Io, root: Dir, gpa: std.mem.Allocator, arena: std.mem.Allocator, findings: *std.ArrayList(text.Finding)) !bool {
     const pol = try policy.loadPolicy(io, root, gpa, arena);
     const proj = try policy.loadProjection(io, root, gpa, arena);
     const roots = try policy.loadRootList(io, root, gpa);
@@ -89,11 +90,14 @@ fn runLint(io: Io, root: Dir, gpa: std.mem.Allocator, arena: std.mem.Allocator, 
 
     try text.checkTree(io, root, gpa, findings);
     try ast.checkTree(io, root, gpa, pol, findings);
+    try ast.checkConcepts(io, root, gpa, roots, pol, findings);
+    try ast.checkTrees(io, root, gpa, pol, findings);
     try graph.checkDag(io, root, gpa, roots, pol, findings);
     try graph.checkDuplicates(io, root, gpa, roots, findings);
     try scan.checkSecrets(io, root, gpa, findings);
     try scan.checkLayout(io, root, gpa, roots, pol, findings);
     try projection.check(io, root, gpa, arena, roots, pol, proj, findings);
+    return pol.review_fails_lint;
 }
 
 fn runGitCheck(

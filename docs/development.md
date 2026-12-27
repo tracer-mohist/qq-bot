@@ -15,6 +15,8 @@ Present package roots are listed in `config/root.list`. Recognized roots, includ
 
 `zig build check` reads package `build.zig.zon` path dependencies and also scans `@import` paths, module names, and `build.zig` path strings so a leaf package cannot reach another package tree without a declared edge. When `packages/bot-content` publishes `src/catalog.zig`, the checker treats `Key` as the source of truth for files under `prompts/` and `copy/`.
 
+Directory fan-out reviews above 7 and fails above 9. The repository root uses a closed allow-list. Package-root concept counts review above 7; concept hard fail stays off. History, tool, and deliberation tree levels fail above 7 children when those files exist.
+
 ## Toolchain
 
 Install Zig 0.17.1. The exact version is recorded in `.zig-version`.

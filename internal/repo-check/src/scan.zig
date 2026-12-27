@@ -112,14 +112,16 @@ pub fn checkLayout(
     pol: policy.Policy,
     findings: *std.ArrayList(text.Finding),
 ) !void {
-    try checkForbidden(io, root, gpa, findings);
+    try checkForbidden(io, root, gpa, pol, findings);
+    try checkRootAllow(io, root, gpa, pol, findings);
+    try checkRepoFanout(io, root, gpa, pol, findings);
     for (roots) |pkg| {
         try checkPackageRoot(io, root, gpa, pkg, pol, findings);
     }
     try checkAgents(io, root, gpa, findings);
 }
 
-fn checkForbidden(io: Io, root: Dir, gpa: Allocator, findings: *std.ArrayList(text.Finding)) !void {
+fn checkForbidden(io: Io, root: Dir, gpa: Allocator, pol: policy.Policy, findings: *std.ArrayList(text.Finding)) !void {
     var walker = try root.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
@@ -138,7 +140,53 @@ fn checkForbidden(io: Io, root: Dir, gpa: Allocator, findings: *std.ArrayList(te
                     try text.addFinding(gpa, findings, entry.path, "forbidden generated-output directory name");
                 }
             }
+            if (policy.contains(pol.forbidden_dir_names, entry.basename)) {
+                try text.addFinding(gpa, findings, entry.path, "forbidden dumping-ground directory name");
+            }
         }
+    }
+}
+
+fn checkRootAllow(
+    io: Io,
+    root: Dir,
+    gpa: Allocator,
+    pol: policy.Policy,
+    findings: *std.ArrayList(text.Finding),
+) !void {
+    if (pol.root_visible_allow.len == 0) return;
+    var it = root.iterate();
+    while (try it.next(io)) |entry| {
+        if (!pol.count_hidden and fs.isHidden(entry.name)) continue;
+        if (policy.contains(pol.root_visible_allow, entry.name)) continue;
+        const message = try std.fmt.allocPrint(gpa, "root entry {s} is not on the root allow-list", .{entry.name});
+        defer gpa.free(message);
+        try text.addFinding(gpa, findings, entry.name, message);
+    }
+}
+
+fn checkRepoFanout(
+    io: Io,
+    root: Dir,
+    gpa: Allocator,
+    pol: policy.Policy,
+    findings: *std.ArrayList(text.Finding),
+) !void {
+    var walker = try root.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (fs.shouldSkipName(entry.basename)) {
+            if (entry.kind == .directory) walker.leave(io);
+            continue;
+        }
+        if (entry.kind != .directory) continue;
+        if (std.mem.eql(u8, entry.path, ".agents")) continue;
+        var dir = root.openDir(io, entry.path, .{ .iterate = true }) catch {
+            try text.addFinding(gpa, findings, entry.path, "directory could not be opened");
+            continue;
+        };
+        defer dir.close(io);
+        try checkFanout(io, dir, gpa, entry.path, pol, findings);
     }
 }
 
@@ -156,14 +204,9 @@ fn checkPackageRoot(
     };
     defer dir.close(io);
 
-    try checkFanout(io, dir, gpa, pkg, pol, findings);
-
     var walker = try dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        if (entry.kind == .directory) {
-            try checkFanoutPath(io, dir, gpa, pkg, entry.path, pol, findings);
-        }
         if (entry.depth() > pol.max_depth) {
             const path = try fs.join(gpa, &.{ pkg, entry.path });
             defer gpa.free(path);
@@ -185,23 +228,13 @@ fn checkFanout(
         const message = try std.fmt.allocPrint(gpa, "directory fan-out {d} exceeds limit {d}", .{ count, pol.fanout_limit });
         defer gpa.free(message);
         try text.addFinding(gpa, findings, path, message);
+        return;
     }
-}
-
-fn checkFanoutPath(
-    io: Io,
-    pkg_dir: Dir,
-    gpa: Allocator,
-    pkg: []const u8,
-    rel: []const u8,
-    pol: policy.Policy,
-    findings: *std.ArrayList(text.Finding),
-) !void {
-    var dir = try pkg_dir.openDir(io, rel, .{ .iterate = true });
-    defer dir.close(io);
-    const path = try fs.join(gpa, &.{ pkg, rel });
-    try checkFanout(io, dir, gpa, path, pol, findings);
-    gpa.free(path);
+    if (count > pol.fanout_review) {
+        const message = try std.fmt.allocPrint(gpa, "directory fan-out {d} exceeds review {d}", .{ count, pol.fanout_review });
+        defer gpa.free(message);
+        try text.addReview(gpa, findings, path, message);
+    }
 }
 
 fn countEntries(io: Io, dir: Dir, count_hidden: bool) !u32 {
@@ -401,4 +434,91 @@ test "secret walk reports env files without echoing values" {
 test "kebab helper" {
     try std.testing.expect(isKebab("toolchain-version"));
     try std.testing.expect(!isKebab("Bad_Name"));
+}
+
+test "fan-out review stays non-blocking and limit fails" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeNumberedFiles(io, tmp.dir, 8);
+
+    const pol = policy.Policy{
+        .zig_version = "0.17.1",
+        .fanout_review = 7,
+        .fanout_limit = 9,
+        .max_depth = 8,
+        .count_hidden = false,
+        .long_copy_min = 80,
+        .commit_types = &.{},
+        .branch_exact = &.{},
+        .branch_prefixes = &.{},
+        .tag_prefix = "v",
+        .runtime_copy_roots = &.{},
+        .recognized_roots = &.{},
+        .allowed_edges = &.{},
+    };
+    var findings: std.ArrayList(text.Finding) = .empty;
+    defer freeScanFindings(gpa, &findings);
+    try checkFanout(io, tmp.dir, gpa, "sample", pol, &findings);
+    try std.testing.expectEqual(@as(usize, 1), findings.items.len);
+    try std.testing.expect(findings.items[0].review);
+    try std.testing.expect(std.mem.indexOf(u8, findings.items[0].message, "exceeds review 7") != null);
+    try std.testing.expect(!text.hasBlocking(findings.items, false));
+
+    try writeNumberedFiles(io, tmp.dir, 10);
+    freeScanFindings(gpa, &findings);
+    findings = .empty;
+    try checkFanout(io, tmp.dir, gpa, "sample", pol, &findings);
+    try std.testing.expectEqual(@as(usize, 1), findings.items.len);
+    try std.testing.expect(!findings.items[0].review);
+    try std.testing.expect(std.mem.indexOf(u8, findings.items[0].message, "exceeds limit 9") != null);
+}
+
+test "root allow-list rejects a new visible name" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "ok\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.txt", .data = "no\n" });
+    const allow = [_][]const u8{"README.md"};
+    const pol = policy.Policy{
+        .zig_version = "0.17.1",
+        .fanout_review = 7,
+        .fanout_limit = 9,
+        .max_depth = 8,
+        .count_hidden = false,
+        .long_copy_min = 80,
+        .commit_types = &.{},
+        .branch_exact = &.{},
+        .branch_prefixes = &.{},
+        .tag_prefix = "v",
+        .runtime_copy_roots = &.{},
+        .recognized_roots = &.{},
+        .allowed_edges = &.{},
+        .root_visible_allow = &allow,
+    };
+    var findings: std.ArrayList(text.Finding) = .empty;
+    defer freeScanFindings(gpa, &findings);
+    try checkRootAllow(io, tmp.dir, gpa, pol, &findings);
+    try std.testing.expectEqual(@as(usize, 1), findings.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, findings.items[0].message, "extra.txt") != null);
+}
+
+fn writeNumberedFiles(io: Io, dir: Dir, count: usize) !void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "f{d}.txt", .{i});
+        try dir.writeFile(io, .{ .sub_path = name, .data = "x\n" });
+    }
+}
+
+fn freeScanFindings(gpa: Allocator, findings: *std.ArrayList(text.Finding)) void {
+    for (findings.items) |finding| {
+        gpa.free(finding.path);
+        gpa.free(finding.message);
+    }
+    findings.deinit(gpa);
 }

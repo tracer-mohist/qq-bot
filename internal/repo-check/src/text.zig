@@ -7,6 +7,7 @@ const fs = @import("fs.zig");
 pub const Finding = struct {
     path: []const u8,
     message: []const u8,
+    review: bool = false,
 };
 
 pub fn addFinding(
@@ -15,10 +16,36 @@ pub fn addFinding(
     path: []const u8,
     message: []const u8,
 ) !void {
+    try addFindingKind(gpa, findings, path, message, false);
+}
+
+pub fn addReview(
+    gpa: Allocator,
+    findings: *std.ArrayList(Finding),
+    path: []const u8,
+    message: []const u8,
+) !void {
+    try addFindingKind(gpa, findings, path, message, true);
+}
+
+fn addFindingKind(
+    gpa: Allocator,
+    findings: *std.ArrayList(Finding),
+    path: []const u8,
+    message: []const u8,
+    review: bool,
+) !void {
     const owned_path = try gpa.dupe(u8, path);
     errdefer gpa.free(owned_path);
     const owned_message = try gpa.dupe(u8, message);
-    try findings.append(gpa, .{ .path = owned_path, .message = owned_message });
+    try findings.append(gpa, .{ .path = owned_path, .message = owned_message, .review = review });
+}
+
+pub fn hasBlocking(findings: []const Finding, review_fails_lint: bool) bool {
+    for (findings) |finding| {
+        if (!finding.review or review_fails_lint) return true;
+    }
+    return false;
 }
 
 pub fn checkTree(io: Io, root: Dir, gpa: Allocator, findings: *std.ArrayList(Finding)) !void {
