@@ -8,10 +8,10 @@ const events = @import("runtime/events.zig");
 const clock_mod = @import("runtime/clock.zig");
 const aggregate = @import("trpg/aggregate.zig");
 const timers_mod = @import("runtime/timers.zig");
-const deliberation_mod = @import("runtime/deliberation.zig");
+const deliberation_mod = @import("runtime/thinking.zig");
 const log_mod = @import("runtime/log.zig");
 const decide_mod = @import("trpg/decide.zig");
-const tool_tree = @import("trpg/tool_tree.zig");
+const tool_tree = @import("trpg/tools.zig");
 
 pub const PendingNav = struct {
     kind: enum { fork, switch_game },

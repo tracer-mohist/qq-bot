@@ -21,8 +21,8 @@ const clock_mod = @import("runtime/clock.zig");
 const timers_mod = @import("runtime/timers.zig");
 const actor_mod = @import("runtime/actor.zig");
 const log_mod = @import("runtime/log.zig");
-const deliberation_mod = @import("runtime/deliberation.zig");
-const tool_tree = @import("trpg/tool_tree.zig");
+const deliberation_mod = @import("runtime/thinking.zig");
+const tool_tree = @import("trpg/tools.zig");
 
 pub const CrashPoint = enum {
     none,
