@@ -412,7 +412,7 @@ fn parseEntry(allocator: Allocator, payload: []const u8, owned: *std.ArrayList([
     const role_end = std.mem.indexOfScalar(u8, rest, ' ') orelse return error.InvalidRecord;
     const role = std.meta.stringToEnum(history.Entry.Role, rest[0..role_end]) orelse return error.InvalidRecord;
     const after_role = rest[role_end + 1 ..];
-    const player_end = indexUnescapedSpace(after_role) orelse return error.InvalidRecord;
+    const player_end = std.mem.indexOfScalar(u8, after_role, ' ') orelse return error.InvalidRecord;
     const player_id = try unescape(allocator, after_role[0..player_end]);
     owned.append(allocator, player_id) catch |err| {
         allocator.free(player_id);
@@ -429,18 +429,6 @@ fn parseEntry(allocator: Allocator, payload: []const u8, owned: *std.ArrayList([
         .role = role,
         .text = text,
     };
-}
-
-fn indexUnescapedSpace(text: []const u8) ?usize {
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '\\' and i + 1 < text.len) {
-            i += 1;
-            continue;
-        }
-        if (text[i] == ' ') return i;
-    }
-    return null;
 }
 
 fn visibleTo(entry: history.Entry, reader_id: []const u8) bool {

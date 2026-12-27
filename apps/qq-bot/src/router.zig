@@ -294,7 +294,6 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
     if (!game.committed) try ctx.games.resolve(game, ctx.engines, ctx.clock);
     const reply = try ctx.games.narrate(game, ctx.engines, ctx.model);
     errdefer ctx.allocator.free(reply);
-    if (reply.len == 0) return error.EmptyDelta;
     try recordDeliberation(ctx, conv, turn_key, .narration_plan, reply);
     try ctx.sessions.appendAssistant(conv, reply);
     try ctx.sessions.checkpoint(conv);
@@ -374,8 +373,9 @@ fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
     };
     errdefer ctx.allocator.free(reply);
     if (reply.len == 0) {
+        const unavailable = try ctx.content.render(ctx.allocator, .copy_model_unavailable, "", ctx.bot_name);
         ctx.allocator.free(reply);
-        return ctx.content.render(ctx.allocator, .copy_model_unavailable, "", ctx.bot_name);
+        return unavailable;
     }
     if (ctx.deliberation) |store| {
         try store.record(turn_key, reply);
@@ -618,6 +618,27 @@ test "fork target must name a checkpoint including id 0" {
     });
     defer harness.allocator.free(empty_target);
     try std.testing.expect(std.mem.startsWith(u8, empty_target, "forked "));
+
+    const started_plain = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-start-plain",
+        .content = "/trpg start lantern",
+        .user_openid = "u-fork-plain",
+    });
+    defer harness.allocator.free(started_plain);
+    const conv_plain = harness.sessions.sessions.get("c2c:u-fork-plain").?;
+    _ = try conv_plain.tree.append(null, &.{
+        .{ .visibility = .public, .text = "plain" },
+    }, false);
+    try std.testing.expect(!conv_plain.tree.isCheckpoint(0));
+    const zero_plain = try handle(&harness.ctx, .{
+        .kind = .c2c,
+        .message_id = "m-fork-zero-plain",
+        .content = "/trpg fork 0",
+        .user_openid = "u-fork-plain",
+    });
+    defer harness.allocator.free(zero_plain);
+    try std.testing.expectEqualStrings("need checkpoint", zero_plain);
 
     const started_again = try handle(&harness.ctx, .{
         .kind = .c2c,
