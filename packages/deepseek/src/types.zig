@@ -119,9 +119,64 @@ pub const ToolCallFunction = struct {
 };
 
 pub const ToolCall = struct {
+    index: u32 = 0,
     id: []const u8 = "",
     type: []const u8 = "function",
     function: ToolCallFunction = .{},
+};
+
+/// Rebuilds complete tool calls from streaming deltas. DeepSeek sends the
+/// call id and function name first, then appends argument fragments.
+pub const ToolCallAssembler = struct {
+    allocator: std.mem.Allocator,
+    calls: std.ArrayList(OwnedToolCall) = .empty,
+
+    pub const OwnedToolCall = struct {
+        index: u32,
+        id: std.ArrayList(u8) = .empty,
+        name: std.ArrayList(u8) = .empty,
+        arguments: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *OwnedToolCall, allocator: std.mem.Allocator) void {
+            self.id.deinit(allocator);
+            self.name.deinit(allocator);
+            self.arguments.deinit(allocator);
+            self.* = undefined;
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator) ToolCallAssembler {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ToolCallAssembler) void {
+        for (self.calls.items) |*call| call.deinit(self.allocator);
+        self.calls.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn apply(self: *ToolCallAssembler, delta: ToolCall) !void {
+        const slot = try self.slotFor(delta.index);
+        if (delta.id.len > 0) {
+            slot.id.clearRetainingCapacity();
+            try slot.id.appendSlice(self.allocator, delta.id);
+        }
+        if (delta.function.name.len > 0) {
+            slot.name.clearRetainingCapacity();
+            try slot.name.appendSlice(self.allocator, delta.function.name);
+        }
+        if (delta.function.arguments.len > 0) {
+            try slot.arguments.appendSlice(self.allocator, delta.function.arguments);
+        }
+    }
+
+    fn slotFor(self: *ToolCallAssembler, index: u32) !*OwnedToolCall {
+        for (self.calls.items) |*call| {
+            if (call.index == index) return call;
+        }
+        try self.calls.append(self.allocator, .{ .index = index });
+        return &self.calls.items[self.calls.items.len - 1];
+    }
 };
 
 pub const ChatMessage = struct {
@@ -357,4 +412,39 @@ test "parses tool_calls and json_object assistant content" {
     var json_out = try parseJsonContent(JsonOut, std.testing.allocator, "{\"answer\":\"yes\"}");
     defer json_out.deinit();
     try std.testing.expectEqualStrings("yes", json_out.value.answer);
+}
+
+test "parseJsonContent rejects invalid json_object payloads" {
+    const JsonOut = struct { answer: []const u8 };
+    try std.testing.expectError(error.UnexpectedEndOfInput, parseJsonContent(JsonOut, std.testing.allocator, "{"));
+    try std.testing.expectError(error.SyntaxError, parseJsonContent(JsonOut, std.testing.allocator, "not-json"));
+    try std.testing.expectError(error.MissingField, parseJsonContent(JsonOut, std.testing.allocator, "{\"other\":\"x\"}"));
+    try std.testing.expectError(error.UnexpectedEndOfInput, parseJsonContent(JsonOut, std.testing.allocator, ""));
+}
+
+test "ToolCallAssembler merges streamed argument fragments" {
+    var assembler = ToolCallAssembler.init(std.testing.allocator);
+    defer assembler.deinit();
+
+    try assembler.apply(.{
+        .index = 0,
+        .id = "call_1",
+        .function = .{ .name = "lookup", .arguments = "{\"q\":" },
+    });
+    try assembler.apply(.{
+        .index = 0,
+        .function = .{ .arguments = "\"x\"}" },
+    });
+    try assembler.apply(.{
+        .index = 1,
+        .id = "call_2",
+        .function = .{ .name = "other", .arguments = "{}" },
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), assembler.calls.items.len);
+    try std.testing.expectEqualStrings("call_1", assembler.calls.items[0].id.items);
+    try std.testing.expectEqualStrings("lookup", assembler.calls.items[0].name.items);
+    try std.testing.expectEqualStrings("{\"q\":\"x\"}", assembler.calls.items[0].arguments.items);
+    try std.testing.expectEqualStrings("call_2", assembler.calls.items[1].id.items);
+    try std.testing.expectEqualStrings("{}", assembler.calls.items[1].arguments.items);
 }

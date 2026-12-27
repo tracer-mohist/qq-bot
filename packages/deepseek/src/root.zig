@@ -27,6 +27,7 @@ pub const Tool = types.Tool;
 pub const ToolChoice = types.ToolChoice;
 pub const ResponseFormat = types.ResponseFormat;
 pub const parseJsonContent = types.parseJsonContent;
+pub const ToolCallAssembler = types.ToolCallAssembler;
 
 test {
     std.testing.refAllDecls(@This());

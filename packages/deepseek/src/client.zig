@@ -500,6 +500,36 @@ test "redactSecret removes the API key from diagnostic text" {
     try testing.expect(std.mem.indexOf(u8, redacted, "unit-test-key") == null);
 }
 
+test "redactSecret replaces every occurrence and leaves unrelated text" {
+    const once = try redactSecret(testing.allocator, "no secret here", "unit-test-key");
+    defer testing.allocator.free(once);
+    try testing.expectEqualStrings("no secret here", once);
+
+    const twice = try redactSecret(
+        testing.allocator,
+        "unit-test-key and again unit-test-key",
+        "unit-test-key",
+    );
+    defer testing.allocator.free(twice);
+    try testing.expectEqualStrings("[redacted] and again [redacted]", twice);
+    try testing.expect(std.mem.indexOf(u8, twice, "unit-test-key") == null);
+
+    const empty = try redactSecret(testing.allocator, "unit-test-key", "");
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("unit-test-key", empty);
+}
+
+test "retry delay ignores a missing Retry-After and caps large values" {
+    const options: Options = .{
+        .retry_backoff = timeout_mod.ClockNs.durationMs(100),
+        .max_retry_backoff = timeout_mod.ClockNs.durationMs(250),
+    };
+    try testing.expectEqual(@as(i64, 100), retryDelay(options, null, 0).toMilliseconds());
+    try testing.expectEqual(@as(i64, 200), retryDelay(options, null, 1).toMilliseconds());
+    try testing.expectEqual(@as(i64, 250), retryDelay(options, null, 3).toMilliseconds());
+    try testing.expectEqual(@as(i64, 0), retryDelay(options, 0, 4).toMilliseconds());
+}
+
 const MockResponse = struct {
     status: std.http.Status = .ok,
     body: []const u8,
@@ -965,4 +995,204 @@ test "streaming tool_calls deltas survive one-byte chunks" {
     }
     try testing.expect(saw_name);
     try testing.expect(saw_args);
+}
+
+test "HTTP 422 is not retried" {
+    var mock = try MockServer.start(testing.io, &.{
+        .{ .status = .unprocessable_entity, .body = "{\"error\":{\"message\":\"bad field\"}}" },
+        .{ .body = "{\"id\":\"should-not-run\",\"choices\":[]}" },
+    });
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_retries = 2 });
+    defer client.deinit();
+
+    try testing.expectError(error.InvalidRequest, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expectEqual(@as(usize, 1), mock.handled.load(.seq_cst));
+}
+
+test "max_retries zero surfaces HTTP 503 without a second attempt" {
+    var mock = try MockServer.start(testing.io, &.{
+        .{ .status = .service_unavailable, .body = "{\"error\":{\"message\":\"busy\"}}" },
+        .{ .body = "{\"id\":\"should-not-run\",\"choices\":[]}" },
+    });
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_retries = 0 });
+    defer client.deinit();
+
+    try testing.expectError(error.ServerError, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expectEqual(@as(usize, 1), mock.handled.load(.seq_cst));
+}
+
+test "HTTP 502 is retried and can succeed" {
+    const ok =
+        \\{"id":"cmpl-502","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}
+    ;
+    var mock = try MockServer.start(testing.io, &.{
+        .{ .status = .bad_gateway, .body = "{\"error\":{\"message\":\"gateway\"}}" },
+        .{ .body = ok },
+    });
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{
+        .max_retries = 1,
+        .retry_backoff = timeout_mod.ClockNs.durationMs(1),
+    });
+    defer client.deinit();
+
+    var completion = try client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    });
+    defer completion.deinit();
+    try testing.expectEqualStrings("ok", completion.value().choices[0].message.content.?);
+    try testing.expectEqual(@as(usize, 2), mock.handled.load(.seq_cst));
+}
+
+test "non-numeric Retry-After is ignored" {
+    var mock = try MockServer.start(testing.io, &.{
+        .{
+            .status = .too_many_requests,
+            .body = "{\"error\":{\"message\":\"slow down\"}}",
+            .retry_after = "soon",
+        },
+    });
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_retries = 0 });
+    defer client.deinit();
+
+    try testing.expectError(error.RateLimited, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expect(client.last_failure.retry_after_seconds == null);
+}
+
+test "request timeout is not retried" {
+    var mock = try MockServer.start(testing.io, &.{
+        .{ .body = "", .hang_before_headers = true },
+        .{ .body = "{\"id\":\"should-not-run\",\"choices\":[]}" },
+    });
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{
+        .timeouts = .{
+            .connect = timeout_mod.ClockNs.durationMs(500),
+            .request = timeout_mod.ClockNs.durationMs(200),
+            .idle = timeout_mod.ClockNs.durationMs(200),
+        },
+        .max_retries = 2,
+    });
+    defer client.deinit();
+
+    try testing.expectError(error.Timeout, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expectEqual(@as(usize, 1), mock.handled.load(.seq_cst));
+}
+
+test "json_object completion with invalid content fails parseJsonContent" {
+    const body =
+        \\{"id":"cmpl-bad","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"not-json"}}]}
+    ;
+    var mock = try MockServer.start(testing.io, &.{.{ .body = body }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    var completion = try client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "json" }},
+        .thinking = .{ .type = .disabled },
+        .response_format = .{ .type = .json_object },
+    });
+    defer completion.deinit();
+
+    const JsonOut = struct { answer: []const u8 };
+    try testing.expectError(
+        error.SyntaxError,
+        types.parseJsonContent(JsonOut, testing.allocator, completion.value().choices[0].message.content.?),
+    );
+}
+
+test "HTTP error diagnostics redact every API key occurrence" {
+    var mock = try MockServer.start(testing.io, &.{.{
+        .status = .unauthorized,
+        .body = "{\"error\":{\"message\":\"unit-test-key leaked unit-test-key\"}}",
+    }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_retries = 0 });
+    defer client.deinit();
+
+    try testing.expectError(error.Unauthorized, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expect(std.mem.indexOf(u8, client.last_failure.message, "unit-test-key") == null);
+    try testing.expectEqualStrings("[redacted] leaked [redacted]", client.last_failure.message);
+}
+
+test "streaming tool-call arguments assemble across one-byte chunks" {
+    const sse_body =
+        "data: {\"id\":\"cmpl-t\",\"choices\":[{\"delta\":{\"tool_calls\":[{" ++
+        "\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n" ++
+        "data: {\"id\":\"cmpl-t\",\"choices\":[{\"delta\":{\"tool_calls\":[{" ++
+        "\"index\":0,\"function\":{\"arguments\":\"\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    var mock = try MockServer.start(testing.io, &.{.{
+        .body = sse_body,
+        .content_type = "text/event-stream",
+        .stream_bytes = true,
+    }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    var stream = try client.chatCompletionsStream(.{
+        .messages = &.{.{ .role = .user, .content = "lookup" }},
+        .thinking = .{ .type = .disabled },
+        .tools = &.{.{ .function = .{ .name = "lookup" } }},
+    });
+    defer stream.deinit();
+
+    var assembler = types.ToolCallAssembler.init(testing.allocator);
+    defer assembler.deinit();
+    while (try stream.next()) |chunk| {
+        if (chunk.choices.len == 0) continue;
+        for (chunk.choices[0].delta.tool_calls) |delta| try assembler.apply(delta);
+    }
+    try testing.expectEqual(@as(usize, 1), assembler.calls.items.len);
+    try testing.expectEqualStrings("call_1", assembler.calls.items[0].id.items);
+    try testing.expectEqualStrings("lookup", assembler.calls.items[0].name.items);
+    try testing.expectEqualStrings("{\"q\":\"x\"}", assembler.calls.items[0].arguments.items);
 }

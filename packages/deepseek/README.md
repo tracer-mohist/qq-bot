@@ -24,4 +24,4 @@ zig build check
 
 ## Unverified behavior
 
-Live requests to `https://api.deepseek.com`, including TLS, production rate-limit headers, and real SSE keep-alive timing, are **UNVERIFIED**.
+Live requests to `https://api.deepseek.com`, including TLS, production rate-limit headers, real SSE keep-alive timing, live tool calling, and live JSON-object responses, are **UNVERIFIED**.

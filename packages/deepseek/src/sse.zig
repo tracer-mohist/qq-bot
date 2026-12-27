@@ -343,6 +343,31 @@ test "rejects a stream that exceeds the configured buffer budget" {
     try testing.expectError(error.EventTooLarge, parser.feed("0123456789"));
 }
 
+test "reconstructs a tool-call SSE payload at every split position" {
+    const stream =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{" ++
+        "\"index\":0,\"id\":\"call_1\"}]}}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var split: usize = 0;
+    while (split <= stream.len) : (split += 1) {
+        var parser = Parser.init(testing.allocator);
+        defer parser.deinit();
+        try parser.feed(stream[0..split]);
+        var collected = try collectEvents(&parser, testing.allocator);
+        defer {
+            for (collected.items) |item| testing.allocator.free(item);
+            collected.deinit(testing.allocator);
+        }
+        try parser.feed(stream[split..]);
+        while (try parser.next()) |event| {
+            try collected.append(testing.allocator, try testing.allocator.dupe(u8, event.data));
+        }
+        try testing.expectEqual(@as(usize, 2), collected.items.len);
+        try testing.expect(std.mem.indexOf(u8, collected.items[0], "call_1") != null);
+        try testing.expectEqualStrings("[DONE]", collected.items[1]);
+    }
+}
+
 test "preserves UTF-8 split across chunk boundaries" {
     const payload = "data: 你好\n\n";
     var parser = Parser.init(testing.allocator);
