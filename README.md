@@ -1,10 +1,10 @@
 # qq-bot
 
-QQ Bot written in Zig. The repository is a monorepo. Runtime applications and libraries are reserved for later work. The current tree provides workspace orchestration and repository governance.
+QQ Bot written in Zig. The repository is a monorepo. Runtime applications and libraries are reserved for later work. The current tree provides workspace orchestration, repository governance, and runtime content.
 
 ## Status
 
-Phase 1 is in place: root build orchestration, package roots, and `internal/repo-check`. `packages/trpg-core` is the deterministic TRPG rules engine. The QQ API client, DeepSeek client, runtime content, and bot application are stubs.
+Phase 1 is in place: root build orchestration, package roots, and `internal/repo-check`. `packages/trpg-core` is the deterministic TRPG rules engine. `packages/bot-content` provides DeepSeek prompts, QQ user copy, typed content keys, and placeholder formatting. The QQ API client, DeepSeek client, and bot application are stubs.
 
 ## Layout
 
