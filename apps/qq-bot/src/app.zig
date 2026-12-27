@@ -420,7 +420,6 @@ pub const App = struct {
             .gateway_seq = self.committed_seq orelse 0,
             .log_seq = if (self.event_log.next_seq == 0) 0 else self.event_log.next_seq - 1,
             .channels = channels,
-            .history = "",
             .timers = timers,
             .intents = intents,
             .deliberation = deliberation,
@@ -445,7 +444,6 @@ pub const App = struct {
             defer self.allocator.free(loaded.bytes);
             snapshot_seq = loaded.snapshot.log_seq;
             if (loaded.snapshot.sessions.len > 0) try self.sessions.load(loaded.snapshot.sessions);
-            if (loaded.snapshot.history.len > 0 and loaded.snapshot.sessions.len == 0) try self.sessions.load(loaded.snapshot.history);
             if (loaded.snapshot.channels.len > 0) try self.sessions.loadChannels(loaded.snapshot.channels);
             if (loaded.snapshot.games.len > 0) try self.games.load(loaded.snapshot.games);
             if (loaded.snapshot.dedup.len > 0) try self.dedup.load(loaded.snapshot.dedup);
