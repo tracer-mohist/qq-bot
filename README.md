@@ -4,13 +4,14 @@ QQ Bot written in Zig. The repository is a monorepo. Runtime applications and li
 
 ## Status
 
-Phase 1 is in place: root build orchestration, package roots, and `internal/repo-check`. `packages/trpg-core` is the deterministic TRPG rules engine. `packages/bot-content` provides DeepSeek prompts, QQ user copy, typed content keys, and placeholder formatting. The QQ API client, DeepSeek client, and bot application are stubs.
+Phase 1 is in place: root build orchestration, package roots, and `internal/repo-check`. `packages/trpg-core` is the deterministic TRPG rules engine. `packages/bot-content` provides DeepSeek prompts, QQ user copy, typed content keys, and placeholder formatting. `packages/scenario-pack` provides built-in worlds, rulebook templates, and scenarios. The QQ API client, DeepSeek client, and bot application are stubs.
 
 ## Layout
 
 - `apps/qq-bot/`: deployable QQ Bot application
 - `packages/qq-api/`, `packages/deepseek/`, `packages/bot-content/`, `packages/trpg-core/`: reusable libraries
-- `packages/narrative-engine/`, `packages/scenario-pack/`: recognized library roots that land in later changes
+- `packages/scenario-pack/`: built-in worlds, rulebook templates, and scenarios
+- `packages/narrative-engine/`: recognized library root that lands in a later change
 - `internal/repo-check/`: private governance tool, never imported by apps or packages
 - `internal/e2e-sim/`: recognized offline harness root that lands in a later change
 

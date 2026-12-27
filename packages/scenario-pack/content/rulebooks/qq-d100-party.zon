@@ -1,0 +1,37 @@
+.{
+    .id = "qq-d100-party",
+    .title = "QQ d100 party watch",
+    .check = .{
+        .die = "1d100",
+        .success = .lte_target,
+        .advantage_keep = .lower,
+        .disadvantage_keep = .higher,
+    },
+    .growth = .{
+        .die = "1d100",
+        .success = .gt_current,
+    },
+    .pressure = .{
+        .resource_id = "san",
+        .per_round = 1,
+    },
+    .attributes = .{
+        .{ .id = "might", .name = "体魄", .min = 1, .max = 100 },
+        .{ .id = "agility", .name = "敏捷", .min = 1, .max = 100 },
+        .{ .id = "mind", .name = "心智", .min = 1, .max = 100 },
+        .{ .id = "will", .name = "意志", .min = 1, .max = 100 },
+        .{ .id = "presence", .name = "风度", .min = 1, .max = 100 },
+        .{ .id = "craft", .name = "技艺", .min = 1, .max = 100 },
+    },
+    .resources = .{
+        .{ .id = "hp", .name = "体力", .min = 0, .max = 20 },
+        .{ .id = "san", .name = "理智", .min = 0, .max = 20 },
+        .{ .id = "exp", .name = "经验", .min = 0, .max = 999 },
+        .{ .id = "luck", .name = "幸运", .min = 0, .max = 100 },
+    },
+    .conditions = .{
+        .{ .id = "dying", .name = "濒死" },
+        .{ .id = "scattered", .name = "分散" },
+    },
+    .dying_rounds = 1,
+}
