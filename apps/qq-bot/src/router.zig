@@ -288,13 +288,12 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
         try ctx.games.interpret(game, ctx.model);
     }
     if (!game.committed) try ctx.games.resolve(game, ctx.engines, ctx.clock);
-    const reply = try ctx.games.narrate(game, ctx.engines, ctx.model);
+    const reply = try ctx.games.narrate(game, ctx.engines, ctx.model, ctx.clock);
     errdefer ctx.allocator.free(reply);
     try recordDeliberation(ctx, conv, turn_key, .narration_plan, reply);
     try ctx.sessions.appendAssistant(conv, reply);
     ctx.sessions.checkpoint(conv);
     if (game.phase != .ending) {
-        _ = ctx.games.begin(game, ctx.clock);
         _ = try ctx.timers.arm(game.channel_key, game.deadline_ms, game.round_id);
     }
     return reply;
@@ -520,6 +519,74 @@ test "trpg start join begin and resolve a round" {
     });
     defer harness.allocator.free(acted);
     try std.testing.expect(acted.len > 0);
+    const game = harness.games.getByChannel("group:g1", null).?;
+    try std.testing.expect(game.deadline_ms > harness.clock.clock().nowMs());
+}
+
+test "non-empty model narration leaves a usable collection window" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    harness.model_mock.reply = "The lantern answers.";
+    try startCollectingGroup(&harness, "g-live", "host", "p2");
+    const first = try handle(&harness.ctx, groupMsg("m-live-a", "g-live", "host", "look around"));
+    defer harness.allocator.free(first);
+    try std.testing.expectEqualStrings("action recorded", first);
+    const narrated = try handle(&harness.ctx, groupMsg("m-live-b", "g-live", "p2", "check the oil"));
+    defer harness.allocator.free(narrated);
+    try std.testing.expectEqualStrings("The lantern answers.", narrated);
+    const game = harness.games.getByChannel("group:g-live", null).?;
+    try std.testing.expect(game.deadline_ms > harness.clock.clock().nowMs());
+    harness.clock.advance(1_000);
+    const later = try handle(&harness.ctx, groupMsg("m-live-c", "g-live", "host", "wait here"));
+    defer harness.allocator.free(later);
+    try std.testing.expectEqualStrings("action recorded", later);
+}
+
+test "empty or failed model narration leaves a usable collection window" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    harness.model_mock.reply = "";
+    try startCollectingGroup(&harness, "g-empty", "host", "p2");
+    const empty_first = try handle(&harness.ctx, groupMsg("m-empty-a", "g-empty", "host", "look around"));
+    defer harness.allocator.free(empty_first);
+    const empty_reply = try handle(&harness.ctx, groupMsg("m-empty-b", "g-empty", "p2", "check the oil"));
+    defer harness.allocator.free(empty_reply);
+    try std.testing.expect(empty_reply.len > 0);
+    const empty_game = harness.games.getByChannel("group:g-empty", null).?;
+    try std.testing.expect(empty_game.deadline_ms > harness.clock.clock().nowMs());
+
+    harness.model_mock.fail = error.Unavailable;
+    try startCollectingGroup(&harness, "g-fail", "host", "p2");
+    const fail_first = try handle(&harness.ctx, groupMsg("m-fail-a", "g-fail", "host", "look around"));
+    defer harness.allocator.free(fail_first);
+    const failed_reply = try handle(&harness.ctx, groupMsg("m-fail-b", "g-fail", "p2", "check the oil"));
+    defer harness.allocator.free(failed_reply);
+    try std.testing.expect(failed_reply.len > 0);
+    const failed_game = harness.games.getByChannel("group:g-fail", null).?;
+    try std.testing.expect(failed_game.deadline_ms > harness.clock.clock().nowMs());
+}
+
+fn groupMsg(message_id: []const u8, group: []const u8, member: []const u8, content: []const u8) ports.InboundMessage {
+    return .{
+        .kind = .group,
+        .message_id = message_id,
+        .content = content,
+        .group_openid = group,
+        .member_openid = member,
+    };
+}
+
+fn startCollectingGroup(harness: *TestHarness, group: []const u8, host: []const u8, guest: []const u8) !void {
+    const started = try handle(&harness.ctx, groupMsg("m-start", group, host, "/trpg start lantern"));
+    defer harness.allocator.free(started);
+    const joined = try handle(&harness.ctx, groupMsg("m-join", group, guest, "/trpg join"));
+    defer harness.allocator.free(joined);
+    const began = try handle(&harness.ctx, groupMsg("m-begin", group, host, "/trpg begin"));
+    defer harness.allocator.free(began);
+    try std.testing.expectEqualStrings("collecting", began);
 }
 
 test "roll commits the persisted trpg-core game" {

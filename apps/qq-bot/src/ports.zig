@@ -127,16 +127,6 @@ pub const NarrativeResult = struct {
     }
 };
 
-/// `packages/trpg-core` dice surface used by the app.
-pub const TrpgCore = struct {
-    ptr: *anyopaque,
-    rollFn: *const fn (ptr: *anyopaque, allocator: Allocator, expr: []const u8) Allocator.Error![]u8,
-
-    pub fn roll(self: TrpgCore, allocator: Allocator, expr: []const u8) Allocator.Error![]u8 {
-        return self.rollFn(self.ptr, allocator, expr);
-    }
-};
-
 /// `packages/scenario-pack` world and scenario lookup surface.
 pub const ScenarioPack = struct {
     ptr: *anyopaque,
@@ -163,7 +153,6 @@ pub const Narrative = struct {
 };
 
 pub const Engines = struct {
-    trpg: TrpgCore,
     scenarios: ScenarioPack,
     narrative: Narrative,
 };
