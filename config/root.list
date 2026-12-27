@@ -1,8 +1,7 @@
 # package roots for repository checks
 # one root per line, relative to the project root
 # a root is a distributable package or module, not any directory
-# recognized roots may stay absent until their package lands
-# when a recognized directory appears, list it here
+# every recognized root is listed here
 apps/qq-bot
 packages/qq-api
 packages/deepseek

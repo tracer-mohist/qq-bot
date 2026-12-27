@@ -1,7 +1,8 @@
 //! Runtime configuration and environment secrets.
 //!
-//! Non-secret defaults live in `config/runtime.zon`. Secrets are read only
-//! from `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and `DEEPSEEK_API_KEY`.
+//! Non-secret defaults live in the file named by `QQ_BOT_RUNTIME_CONFIG`.
+//! Secrets are read only from `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and
+//! `DEEPSEEK_API_KEY`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -43,6 +44,8 @@ pub const Secrets = struct {
     deepseek_api_key: []const u8,
 };
 
+pub const runtime_config_env = "QQ_BOT_RUNTIME_CONFIG";
+
 pub const LoadError = error{
     MissingAppId,
     MissingAppSecret,
@@ -68,7 +71,7 @@ pub fn load(io: Io, gpa: Allocator, environ: *const std.process.Environ.Map) Loa
     errdefer arena.deinit();
     const allocator = arena.allocator();
 
-    const runtime = try loadRuntime(io, gpa, allocator);
+    const runtime = try loadRuntime(io, gpa, allocator, environ);
     const secrets = try loadSecrets(allocator, environ);
     return .{
         .runtime = runtime,
@@ -77,9 +80,14 @@ pub fn load(io: Io, gpa: Allocator, environ: *const std.process.Environ.Map) Loa
     };
 }
 
-pub fn loadRuntime(io: Io, gpa: Allocator, arena: Allocator) LoadError!Runtime {
-    const path = try findRuntimePath(io, gpa);
-    defer gpa.free(path);
+pub fn loadRuntime(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    environ: *const std.process.Environ.Map,
+) LoadError!Runtime {
+    const path = environ.get(runtime_config_env) orelse return error.ConfigNotFound;
+    if (path.len == 0) return error.ConfigNotFound;
     const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return error.ConfigNotFound,
         else => |e| return e,
@@ -119,19 +127,6 @@ fn requireSecret(
     return allocator.dupe(u8, value);
 }
 
-fn findRuntimePath(io: Io, gpa: Allocator) LoadError![]u8 {
-    const candidates = [_][]const u8{
-        "config/runtime.zon",
-        "../../config/runtime.zon",
-        "../config/runtime.zon",
-    };
-    for (candidates) |candidate| {
-        Io.Dir.cwd().access(io, candidate, .{}) catch continue;
-        return gpa.dupe(u8, candidate);
-    }
-    return error.ConfigNotFound;
-}
-
 test "runtime defaults cover C2C and group intents" {
     const runtime = Runtime{};
     try std.testing.expectEqual(Transport.websocket, runtime.transport);
@@ -139,16 +134,67 @@ test "runtime defaults cover C2C and group intents" {
     try std.testing.expect(!runtime.log_message_bodies);
 }
 
-test "runtime.zon parses into the config struct" {
+test "runtime config loads from QQ_BOT_RUNTIME_CONFIG outside the checkout" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "runtime.zon",
+        .data =
+        \\.{
+        \\    .transport = .websocket,
+        \\    .qq_api_base = "https://api.bot.qq.com",
+        \\    .deepseek_model = "deepseek-flash",
+        \\    .webhook_port = 8080,
+        \\}
+        ,
+    });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/runtime.zon", .{tmp.sub_path[0..]});
+    defer gpa.free(path);
+
+    var map = std.process.Environ.Map.init(gpa);
+    defer map.deinit();
+    try map.put(runtime_config_env, path);
+
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const runtime = try loadRuntime(io, gpa, arena.allocator());
+    const runtime = try loadRuntime(io, gpa, arena.allocator(), &map);
     try std.testing.expectEqual(Transport.websocket, runtime.transport);
     try std.testing.expectEqualStrings("https://api.bot.qq.com", runtime.qq_api_base);
     try std.testing.expectEqualStrings("deepseek-flash", runtime.deepseek_model);
     try std.testing.expectEqual(@as(u16, 8080), runtime.webhook_port);
+}
+
+test "checked-in runtime.zon parses through QQ_BOT_RUNTIME_CONFIG" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var map = std.process.Environ.Map.init(gpa);
+    defer map.deinit();
+    try map.put(runtime_config_env, "config/runtime.zon");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const runtime = try loadRuntime(io, gpa, arena.allocator(), &map);
+    try std.testing.expectEqual(Transport.websocket, runtime.transport);
+    try std.testing.expectEqualStrings("https://api.bot.qq.com", runtime.qq_api_base);
+    try std.testing.expectEqualStrings("deepseek-flash", runtime.deepseek_model);
+    try std.testing.expectEqual(@as(u16, 8080), runtime.webhook_port);
+}
+
+test "missing runtime config path fails closed" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var map = std.process.Environ.Map.init(gpa);
+    defer map.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(error.ConfigNotFound, loadRuntime(io, gpa, arena.allocator(), &map));
+
+    try map.put(runtime_config_env, "");
+    try std.testing.expectError(error.ConfigNotFound, loadRuntime(io, gpa, arena.allocator(), &map));
+
+    try map.put(runtime_config_env, ".zig-cache/tmp/missing-runtime.zon");
+    try std.testing.expectError(error.ConfigNotFound, loadRuntime(io, gpa, arena.allocator(), &map));
 }
 
 test "missing secrets fail without echoing values" {
