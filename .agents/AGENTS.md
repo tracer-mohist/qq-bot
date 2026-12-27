@@ -14,6 +14,7 @@ LOCAL
 - keep local precedent in `experience/`
 - keep task procedures in `skill/`
 - let a local rule refine a playbook rule without breaking a higher constraint
+- read `docs/development.md` for the workspace task entry, deployment binary, and runtime config path
 
 LAYOUT
 - `AGENTS.md` is the only file at this directory root

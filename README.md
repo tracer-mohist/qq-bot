@@ -23,11 +23,10 @@ QQ Bot written in Zig. The repository is a monorepo with a deployable applicatio
 ## Run
 
 ```sh
-zig build
-./zig-out/bin/qq-bot
+zig build run
 ```
 
-Transport mode and other non-secret defaults live in [`config/runtime.zon`](config/runtime.zon).
+`zig build release-build` installs a ReleaseSafe binary at `zig-out/bin/qq-bot`. A deployment host runs that compiled binary and does not need the Zig toolchain. The binary reads runtime config only from the path in `QQ_BOT_RUNTIME_CONFIG`. Transport mode and other non-secret defaults live in [`config/runtime.zon`](config/runtime.zon). See [`docs/development.md`](docs/development.md).
 
 ## Verify
 

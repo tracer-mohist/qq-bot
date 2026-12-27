@@ -17,6 +17,29 @@ pub fn build(b: *std.Build) void {
     const qq_bot_exe = qq_bot_app.artifact("qq-bot");
     b.installArtifact(qq_bot_exe);
 
+    const runtime_config_path = b.pathResolve(&.{
+        b.root.root_dir.path orelse ".",
+        "config/runtime.zon",
+    });
+
+    const run_step = b.step("run", "Run qq-bot");
+    const run_cmd = b.addRunArtifact(qq_bot_exe);
+    run_cmd.has_side_effects = true;
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.setCwd(b.path("."));
+    run_cmd.setEnvironmentVariable("QQ_BOT_RUNTIME_CONFIG", runtime_config_path);
+    run_cmd.addPassthruArgs();
+    run_step.dependOn(&run_cmd.step);
+
+    const release_app = b.dependency("qq_bot_app", .{
+        .target = target,
+        .optimize = .safe,
+    });
+    const release_exe = release_app.artifact("qq-bot");
+    const release_step = b.step("release-build", "Build and install a ReleaseSafe qq-bot binary");
+    const install_release = b.addInstallArtifact(release_exe, .{});
+    release_step.dependOn(&install_release.step);
+
     const repo_check_exe = repo_check.artifact("repo-check");
 
     const fmt_paths = [_][]const u8{
