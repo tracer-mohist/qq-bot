@@ -1,0 +1,732 @@
+//! Single-writer TRPG game aggregate owned by the application.
+//!
+//! `packages/trpg-core` decides dice and checks. The model may interpret
+//! and narrate, but a committed round is persisted before narration.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ports = @import("../ports.zig");
+const clock_mod = @import("../runtime/clock.zig");
+const trpg_core = @import("trpg_core");
+
+pub const Phase = enum {
+    lobby,
+    character_creation,
+    prologue,
+    action_collection,
+    resolution,
+    narration,
+    ending,
+};
+
+pub const Player = struct {
+    id: []u8,
+    departed: bool = false,
+};
+
+pub const Action = struct {
+    player_id: []u8,
+    text: []u8,
+};
+
+pub const Game = struct {
+    key: []u8,
+    channel_key: []u8,
+    scenario_id: []u8,
+    scene_id: []u8,
+    host_id: []u8,
+    phase: Phase = .lobby,
+    paused: bool = false,
+    players: std.ArrayList(Player) = .empty,
+    actions: std.ArrayList(Action) = .empty,
+    deadline_ms: i64 = 0,
+    committed: bool = false,
+    last_resolution: []u8,
+    recorded_narration: []u8,
+    recorded_roll: u32 = 0,
+    model_calls: u8 = 0,
+    round_id: u32 = 0,
+    last_message_id: []u8,
+    rules: trpg_core.Game,
+
+    pub fn deinit(self: *Game, allocator: Allocator) void {
+        self.rules.deinit();
+        allocator.free(self.key);
+        allocator.free(self.channel_key);
+        allocator.free(self.scenario_id);
+        allocator.free(self.scene_id);
+        allocator.free(self.host_id);
+        allocator.free(self.last_resolution);
+        allocator.free(self.recorded_narration);
+        allocator.free(self.last_message_id);
+        for (self.players.items) |player| allocator.free(player.id);
+        self.players.deinit(allocator);
+        for (self.actions.items) |action| {
+            allocator.free(action.player_id);
+            allocator.free(action.text);
+        }
+        self.actions.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+pub const Store = struct {
+    allocator: Allocator,
+    games: std.StringHashMap(*Game),
+    prng: std.Random.DefaultPrng,
+    prng_draws: u64 = 0,
+    next_game: u32 = 1,
+    action_timeout_ms: u32,
+    action_char_limit: u32,
+    seed: u64,
+    table_rules: trpg_core.Game,
+
+    pub fn init(allocator: Allocator, seed: u64, action_timeout_ms: u32, action_char_limit: u32) Store {
+        return .{
+            .allocator = allocator,
+            .games = std.StringHashMap(*Game).init(allocator),
+            .prng = std.Random.DefaultPrng.init(seed),
+            .action_timeout_ms = action_timeout_ms,
+            .action_char_limit = action_char_limit,
+            .seed = seed,
+            .table_rules = @import("decide.zig").initRules(allocator, seed),
+        };
+    }
+
+    pub fn deinit(self: *Store) void {
+        var it = self.games.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.*.deinit(self.allocator);
+            self.allocator.destroy(entry.value_ptr.*);
+        }
+        self.games.deinit();
+        self.table_rules.deinit();
+        self.* = undefined;
+    }
+
+    pub fn gameKey(allocator: Allocator, message: ports.InboundMessage) Allocator.Error![]u8 {
+        return switch (message.kind) {
+            .c2c => std.fmt.allocPrint(allocator, "c2c:{s}", .{message.user_openid}),
+            .group => std.fmt.allocPrint(allocator, "group:{s}", .{message.group_openid}),
+        };
+    }
+
+    pub fn actorId(message: ports.InboundMessage) []const u8 {
+        return switch (message.kind) {
+            .c2c => message.user_openid,
+            .group => message.member_openid,
+        };
+    }
+
+    pub fn get(self: *Store, key: []const u8) ?*Game {
+        return self.games.get(key);
+    }
+
+    pub fn start(
+        self: *Store,
+        key: []const u8,
+        scenario_id: []const u8,
+        host_id: []const u8,
+        start_scene: []const u8,
+    ) Allocator.Error!*Game {
+        const game_id = try std.fmt.allocPrint(self.allocator, "game-{d}", .{self.next_game});
+        self.next_game += 1;
+        const game = try self.allocator.create(Game);
+        errdefer {
+            self.allocator.free(game_id);
+            self.allocator.destroy(game);
+        }
+        game.* = .{
+            .key = game_id,
+            .channel_key = try self.allocator.dupe(u8, key),
+            .scenario_id = try self.allocator.dupe(u8, scenario_id),
+            .scene_id = try self.allocator.dupe(u8, start_scene),
+            .host_id = try self.allocator.dupe(u8, host_id),
+            .last_resolution = try self.allocator.dupe(u8, ""),
+            .recorded_narration = try self.allocator.dupe(u8, ""),
+            .last_message_id = try self.allocator.dupe(u8, ""),
+            .phase = .lobby,
+            .rules = @import("decide.zig").initRules(self.allocator, self.seed +% self.next_game),
+        };
+        errdefer game.rules.deinit();
+        try game.players.append(self.allocator, .{ .id = try self.allocator.dupe(u8, host_id) });
+        try self.games.put(game.key, game);
+        return game;
+    }
+
+    pub fn getByChannel(self: *Store, channel_key: []const u8, active_game_id: ?[]const u8) ?*Game {
+        if (active_game_id) |id| {
+            if (self.games.get(id)) |game| return game;
+        }
+        var it = self.games.iterator();
+        while (it.next()) |entry| {
+            const game = entry.value_ptr.*;
+            if (!game.paused and std.mem.eql(u8, game.channel_key, channel_key)) return game;
+        }
+        return null;
+    }
+
+    pub fn pause(game: *Game) void {
+        game.paused = true;
+    }
+
+    pub fn join(self: *Store, game: *Game, player_id: []const u8) Allocator.Error!bool {
+        if (findPlayer(game, player_id)) |player| {
+            player.departed = false;
+            return true;
+        }
+        if (game.phase != .lobby and game.phase != .character_creation) return false;
+        try game.players.append(self.allocator, .{ .id = try self.allocator.dupe(u8, player_id) });
+        return true;
+    }
+
+    pub fn begin(self: *Store, game: *Game, clock: clock_mod.Clock) bool {
+        if (game.phase != .lobby and game.phase != .character_creation and game.phase != .prologue) return false;
+        game.phase = .action_collection;
+        game.deadline_ms = clock.nowMs() + self.action_timeout_ms;
+        game.committed = false;
+        game.model_calls = 0;
+        game.round_id += 1;
+        game.paused = false;
+        clearActions(self.allocator, game);
+        return true;
+    }
+
+    pub fn submitAction(self: *Store, game: *Game, player_id: []const u8, text: []const u8, clock: clock_mod.Clock) !enum { accepted, late, too_long, not_collecting, unknown_player } {
+        if (game.paused or game.phase != .action_collection or game.committed) return .not_collecting;
+        if (clock.nowMs() >= game.deadline_ms) return .late;
+        if (text.len > self.action_char_limit) return .too_long;
+        const player = findPlayer(game, player_id) orelse return .unknown_player;
+        if (player.departed) return .unknown_player;
+        for (game.actions.items) |*action| {
+            if (std.mem.eql(u8, action.player_id, player_id)) {
+                self.allocator.free(action.text);
+                action.text = try self.allocator.dupe(u8, text);
+                return .accepted;
+            }
+        }
+        try game.actions.append(self.allocator, .{
+            .player_id = try self.allocator.dupe(u8, player_id),
+            .text = try self.allocator.dupe(u8, text),
+        });
+        return .accepted;
+    }
+
+    pub fn allSubmitted(game: *const Game) bool {
+        var active: usize = 0;
+        for (game.players.items) |player| {
+            if (!player.departed) active += 1;
+        }
+        return active > 0 and game.actions.items.len >= active;
+    }
+
+    pub fn timeoutDue(game: *const Game, clock: clock_mod.Clock) bool {
+        return game.phase == .action_collection and !game.committed and clock.nowMs() >= game.deadline_ms;
+    }
+
+    pub fn resolve(self: *Store, game: *Game, engines: ports.Engines, clock: clock_mod.Clock) !void {
+        _ = engines;
+        game.phase = .resolution;
+        const roll_value = try @import("decide.zig").commitRound(self, game, clock);
+        _ = self.draw();
+        var summary: std.ArrayList(u8) = .empty;
+        errdefer summary.deinit(self.allocator);
+        try summary.appendSlice(self.allocator, "resolved ");
+        try summary.print(self.allocator, "1d100={d}", .{roll_value});
+        for (game.actions.items) |action| {
+            try summary.appendSlice(self.allocator, " | ");
+            try summary.appendSlice(self.allocator, action.player_id);
+            try summary.appendSlice(self.allocator, ":");
+            try summary.appendSlice(self.allocator, action.text);
+        }
+        self.allocator.free(game.last_resolution);
+        game.last_resolution = try summary.toOwnedSlice(self.allocator);
+        game.committed = true;
+        game.phase = .narration;
+    }
+
+    pub fn applyRecorded(self: *Store, game: *Game, resolution: []const u8, roll: u32) Allocator.Error!void {
+        self.allocator.free(game.last_resolution);
+        game.last_resolution = try self.allocator.dupe(u8, resolution);
+        game.recorded_roll = roll;
+        game.committed = true;
+        game.phase = .narration;
+    }
+
+    pub fn interpret(self: *Store, game: *Game, model: ports.Model) Allocator.Error!void {
+        if (game.model_calls >= 1) return;
+        game.model_calls += 1;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        for (game.actions.items) |action| {
+            try buf.appendSlice(self.allocator, action.player_id);
+            try buf.append(self.allocator, ':');
+            try buf.appendSlice(self.allocator, action.text);
+            try buf.append(self.allocator, '\n');
+        }
+        const interpreted = model.complete(self.allocator, .{
+            .system_text = "Return typed action proposals only.",
+            .messages = &.{.{ .role = .user, .content = buf.items }},
+        }) catch return;
+        self.allocator.free(interpreted);
+    }
+
+    pub fn narrate(self: *Store, game: *Game, engines: ports.Engines, model: ports.Model) Allocator.Error![]u8 {
+        if (game.model_calls < 2) {
+            game.model_calls += 1;
+            if (game.recorded_narration.len > 0) {
+                game.phase = .action_collection;
+                game.committed = false;
+                game.deadline_ms = 0;
+                clearActions(self.allocator, game);
+                return self.allocator.dupe(u8, game.recorded_narration);
+            }
+            const narrated = model.complete(self.allocator, .{
+                .system_text = "Narrate only the committed result.",
+                .messages = &.{.{ .role = .user, .content = game.last_resolution }},
+            }) catch null;
+            if (narrated) |text| {
+                defer self.allocator.free(text);
+                if (text.len > 0) {
+                    self.allocator.free(game.recorded_narration);
+                    game.recorded_narration = try self.allocator.dupe(u8, text);
+                    game.phase = .action_collection;
+                    game.committed = false;
+                    game.deadline_ms = 0;
+                    clearActions(self.allocator, game);
+                    return self.allocator.dupe(u8, text);
+                }
+            }
+        }
+        var result = try engines.narrative.advance(self.allocator, .{
+            .scenario_id = game.scenario_id,
+            .scene_id = game.scene_id,
+            .player_text = game.last_resolution,
+            .last_roll = game.last_resolution,
+        });
+        defer result.deinit(self.allocator);
+        self.allocator.free(game.scene_id);
+        game.scene_id = try self.allocator.dupe(u8, result.scene_id);
+        self.allocator.free(game.recorded_narration);
+        game.recorded_narration = try self.allocator.dupe(u8, result.reply);
+        game.phase = .action_collection;
+        game.committed = false;
+        clearActions(self.allocator, game);
+        return self.allocator.dupe(u8, result.reply);
+    }
+
+    pub fn forkFrom(self: *Store, original: *Game, host_id: []const u8) Allocator.Error!*Game {
+        original.paused = true;
+        const forked = try self.start(original.channel_key, original.scenario_id, host_id, original.scene_id);
+        forked.phase = original.phase;
+        return forked;
+    }
+
+    pub fn depart(self: *Store, game: *Game, player_id: []const u8) void {
+        if (findPlayer(game, player_id)) |player| player.departed = true;
+        if (std.mem.eql(u8, game.host_id, player_id)) self.transferHostToNext(game);
+        if (activeCount(game) == 0) game.phase = .ending;
+    }
+
+    pub fn transferHost(self: *Store, game: *Game, actor_id: []const u8, next_host: []const u8) bool {
+        if (!std.mem.eql(u8, game.host_id, actor_id)) return false;
+        const player = findPlayer(game, next_host) orelse return false;
+        if (player.departed) return false;
+        const owned = self.allocator.dupe(u8, next_host) catch return false;
+        self.allocator.free(game.host_id);
+        game.host_id = owned;
+        return true;
+    }
+
+    pub fn draw(self: *Store) u64 {
+        self.prng_draws += 1;
+        return self.prng.next();
+    }
+
+    pub fn rememberMessage(self: *Store, game: *Game, message_id: []const u8) Allocator.Error!void {
+        self.allocator.free(game.last_message_id);
+        game.last_message_id = try self.allocator.dupe(u8, message_id);
+    }
+
+    pub fn encode(self: *Store, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "P {d} {d} {d} {d} {d} {d}\n", .{
+            self.prng.s[0],
+            self.prng.s[1],
+            self.prng.s[2],
+            self.prng.s[3],
+            self.prng_draws,
+            self.next_game,
+        });
+        var it = self.games.iterator();
+        while (it.next()) |entry| {
+            const game = entry.value_ptr.*;
+            try out.appendSlice(allocator, "G ");
+            try appendField(allocator, &out, game.key);
+            try appendField(allocator, &out, game.channel_key);
+            try appendField(allocator, &out, game.scenario_id);
+            try appendField(allocator, &out, game.scene_id);
+            try appendField(allocator, &out, game.host_id);
+            try out.print(allocator, "{s} {d} {d} {d} {d} {d} {d}\t", .{
+                @tagName(game.phase),
+                @intFromBool(game.paused),
+                game.deadline_ms,
+                @intFromBool(game.committed),
+                game.recorded_roll,
+                game.model_calls,
+                game.round_id,
+            });
+            try appendField(allocator, &out, game.last_resolution);
+            try appendField(allocator, &out, game.recorded_narration);
+            try appendEscaped(allocator, &out, game.last_message_id);
+            try out.append(allocator, '\n');
+            try encodeRules(allocator, &out, "R ", game.key, &game.rules);
+            for (game.players.items) |player| {
+                try out.appendSlice(allocator, "Y ");
+                try appendField(allocator, &out, game.key);
+                try appendField(allocator, &out, player.id);
+                try out.print(allocator, "{d}\n", .{@intFromBool(player.departed)});
+            }
+            for (game.actions.items) |action| {
+                try out.appendSlice(allocator, "A ");
+                try appendField(allocator, &out, game.key);
+                try appendField(allocator, &out, action.player_id);
+                try appendEscaped(allocator, &out, action.text);
+                try out.append(allocator, '\n');
+            }
+        }
+        try encodeRules(allocator, &out, "T ", "", &self.table_rules);
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn load(self: *Store, bytes: []const u8) !void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 2) continue;
+            if (std.mem.startsWith(u8, line, "P ")) {
+                var parts = std.mem.splitScalar(u8, line[2..], ' ');
+                self.prng.s[0] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng.s[1] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng_draws = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.next_game = std.fmt.parseInt(u32, parts.next() orelse "1", 10) catch 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "G ")) {
+                try self.loadGame(line[2..]);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "R ")) {
+                try self.loadRules(line[2..], false);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "T ")) {
+                try self.loadRules(line[2..], true);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "Y ")) {
+                var fields = std.mem.splitScalar(u8, line[2..], '\t');
+                const game_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(game_id);
+                const player_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(player_id);
+                const departed = std.mem.eql(u8, fields.next() orelse "0", "1");
+                const game = self.games.get(game_id) orelse continue;
+                if (findPlayer(game, player_id) == null) {
+                    try game.players.append(self.allocator, .{
+                        .id = try self.allocator.dupe(u8, player_id),
+                        .departed = departed,
+                    });
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "A ")) {
+                var fields = std.mem.splitScalar(u8, line[2..], '\t');
+                const game_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(game_id);
+                const player_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(player_id);
+                const text = try unescape(self.allocator, fields.rest());
+                defer self.allocator.free(text);
+                const game = self.games.get(game_id) orelse continue;
+                try game.actions.append(self.allocator, .{
+                    .player_id = try self.allocator.dupe(u8, player_id),
+                    .text = try self.allocator.dupe(u8, text),
+                });
+            }
+        }
+    }
+
+    fn loadGame(self: *Store, line: []const u8) Allocator.Error!void {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const key = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(key);
+        const channel = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(channel);
+        const scenario = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(scenario);
+        const scene = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(scene);
+        const host = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(host);
+        const meta = fields.next() orelse return;
+        const resolution = try unescape(self.allocator, fields.next() orelse "");
+        errdefer self.allocator.free(resolution);
+        const narration = try unescape(self.allocator, fields.next() orelse "");
+        errdefer self.allocator.free(narration);
+        const last_message = try unescape(self.allocator, fields.rest());
+        errdefer self.allocator.free(last_message);
+        var parts = std.mem.splitScalar(u8, meta, ' ');
+        const phase = std.meta.stringToEnum(Phase, parts.next() orelse "lobby") orelse .lobby;
+        const paused = std.mem.eql(u8, parts.next() orelse "0", "1");
+        const deadline = std.fmt.parseInt(i64, parts.next() orelse "0", 10) catch 0;
+        const committed = std.mem.eql(u8, parts.next() orelse "0", "1");
+        const roll = std.fmt.parseInt(u32, parts.next() orelse "0", 10) catch 0;
+        const model_calls = std.fmt.parseInt(u8, parts.next() orelse "0", 10) catch 0;
+        const round_id = std.fmt.parseInt(u32, parts.next() orelse "0", 10) catch 0;
+        const game = try self.allocator.create(Game);
+        errdefer self.allocator.destroy(game);
+        game.* = .{
+            .key = key,
+            .channel_key = channel,
+            .scenario_id = scenario,
+            .scene_id = scene,
+            .host_id = host,
+            .phase = phase,
+            .paused = paused,
+            .deadline_ms = deadline,
+            .committed = committed,
+            .last_resolution = resolution,
+            .recorded_narration = narration,
+            .recorded_roll = roll,
+            .model_calls = model_calls,
+            .round_id = round_id,
+            .last_message_id = last_message,
+            .rules = @import("decide.zig").initRules(self.allocator, self.seed +% self.next_game),
+        };
+        errdefer game.rules.deinit();
+        try self.games.put(game.key, game);
+    }
+
+    fn loadRules(self: *Store, line: []const u8, table: bool) !void {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const key = if (table) "" else try unescape(self.allocator, fields.next() orelse return);
+        defer if (!table) self.allocator.free(key);
+        const meta = fields.next() orelse return;
+        const tool_name = try unescape(self.allocator, fields.next() orelse "");
+        defer self.allocator.free(tool_name);
+        const tool_payload = try unescape(self.allocator, fields.next() orelse "");
+        defer self.allocator.free(tool_payload);
+        const roll_expr = try unescape(self.allocator, fields.next() orelse "");
+        defer self.allocator.free(roll_expr);
+        const roll_total_text = fields.next() orelse "";
+        const roll_total: ?i32 = if (roll_total_text.len == 0) null else std.fmt.parseInt(i32, roll_total_text, 10) catch null;
+        var parts = std.mem.splitScalar(u8, meta, ' ');
+        const phase = parts.next() orelse "lobby";
+        var rng_state = trpg_core.RngState{ .s = .{ 0, 0, 0, 0 } };
+        rng_state.s[0] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[1] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        const rules = if (table) &self.table_rules else &(self.games.get(key) orelse return).rules;
+        try @import("decide.zig").restoreRules(rules, phase, rng_state, tool_name, tool_payload, roll_expr, roll_total);
+    }
+
+    fn transferHostToNext(self: *Store, game: *Game) void {
+        for (game.players.items) |player| {
+            if (!player.departed) {
+                const owned = self.allocator.dupe(u8, player.id) catch return;
+                self.allocator.free(game.host_id);
+                game.host_id = owned;
+                return;
+            }
+        }
+    }
+};
+
+fn appendField(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    try appendEscaped(allocator, out, text);
+    try out.append(allocator, '\t');
+}
+
+fn appendEscaped(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    for (text) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+fn unescape(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 1;
+            try out.append(allocator, if (text[i] == 'n') '\n' else if (text[i] == 't') '\t' else text[i]);
+        } else {
+            try out.append(allocator, text[i]);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn findPlayer(game: *Game, player_id: []const u8) ?*Player {
+    for (game.players.items) |*player| {
+        if (std.mem.eql(u8, player.id, player_id)) return player;
+    }
+    return null;
+}
+
+fn activeCount(game: *const Game) usize {
+    var count: usize = 0;
+    for (game.players.items) |player| {
+        if (!player.departed) count += 1;
+    }
+    return count;
+}
+
+fn encodeRules(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    prefix: []const u8,
+    key: []const u8,
+    rules: *const trpg_core.Game,
+) Allocator.Error!void {
+    const rng = rules.rngState();
+    try out.appendSlice(allocator, prefix);
+    if (key.len > 0) try appendField(allocator, out, key);
+    try out.print(allocator, "{s} {d} {d} {d} {d}\t", .{
+        @tagName(rules.phase),
+        rng.s[0],
+        rng.s[1],
+        rng.s[2],
+        rng.s[3],
+    });
+    try appendField(allocator, out, rules.last_tool_name);
+    try appendField(allocator, out, rules.last_tool_payload);
+    try appendField(allocator, out, rules.last_roll_expr);
+    if (rules.last_roll) |rolled| {
+        try out.print(allocator, "{d}", .{rolled.total});
+    }
+    try out.append(allocator, '\n');
+}
+
+fn clearActions(allocator: Allocator, game: *Game) void {
+    for (game.actions.items) |action| {
+        allocator.free(action.player_id);
+        allocator.free(action.text);
+    }
+    game.actions.clearRetainingCapacity();
+}
+
+test "C2C and group game keys stay isolated" {
+    const c2c = try Store.gameKey(std.testing.allocator, .{
+        .kind = .c2c,
+        .message_id = "m",
+        .content = "x",
+        .user_openid = "same",
+    });
+    defer std.testing.allocator.free(c2c);
+    const group = try Store.gameKey(std.testing.allocator, .{
+        .kind = .group,
+        .message_id = "m",
+        .content = "x",
+        .group_openid = "same",
+        .member_openid = "mem",
+    });
+    defer std.testing.allocator.free(group);
+    try std.testing.expect(!std.mem.eql(u8, c2c, group));
+}
+
+test "timeout rejects a late action" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(store.begin(game, clock.clock()));
+    clock.advance(60_000);
+    const result = try store.submitAction(game, "host", "open the gate", clock.clock());
+    try std.testing.expect(result == .late);
+}
+
+test "host transfer and departure" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    try std.testing.expect(try store.join(game, "p2"));
+    try std.testing.expect(store.transferHost(game, "host", "p2"));
+    try std.testing.expectEqualStrings("p2", game.host_id);
+    store.depart(game, "p2");
+    try std.testing.expectEqualStrings("host", game.host_id);
+}
+
+test "recorded roll survives snapshot restore" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(store.begin(game, clock.clock()));
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    var live: @import("engine.zig").Live = .{};
+    try store.resolve(game, live.engines(), clock.clock());
+    const roll = game.recorded_roll;
+    try std.testing.expect(roll >= 1 and roll <= 100);
+    try std.testing.expectEqualStrings("rules/check", game.rules.last_tool_name);
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
+    defer restored.deinit();
+    try restored.load(encoded);
+    const loaded = restored.get(game.key).?;
+    try std.testing.expectEqual(roll, loaded.recorded_roll);
+    try std.testing.expectEqualStrings("rules/check", loaded.rules.last_tool_name);
+    try std.testing.expectEqualStrings(game.rules.last_tool_payload, loaded.rules.last_tool_payload);
+    try std.testing.expectEqual(store.prng_draws, restored.prng_draws);
+}
+
+test "round resolve commits recorded_roll through persisted trpg-core apply" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(store.begin(game, clock.clock()));
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    var live: @import("engine.zig").Live = .{};
+    try store.resolve(game, live.engines(), clock.clock());
+    try std.testing.expectEqualStrings("rules/check", game.rules.last_tool_name);
+    try std.testing.expect(game.rules.phase == .resolution);
+    const eq = std.mem.lastIndexOfScalar(u8, game.rules.last_tool_payload, '=') orelse return error.TestUnexpectedResult;
+    const applied = try std.fmt.parseInt(u32, game.rules.last_tool_payload[eq + 1 ..], 10);
+    try std.testing.expectEqual(applied, game.recorded_roll);
+}
+
+test "roll last_roll survives snapshot restore without rerolling" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    const decision = @import("decide.zig").commitRoll(&store, game, "1d20", clock.clock());
+    try std.testing.expect(decision.event == .rolled);
+    @import("decide.zig").apply(game, decision.event);
+    const expr = try std.testing.allocator.dupe(u8, game.rules.last_roll_expr);
+    defer std.testing.allocator.free(expr);
+    const total = game.rules.last_roll.?.total;
+    const rng_state = game.rules.rngState();
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
+    defer restored.deinit();
+    try restored.load(encoded);
+    const loaded = restored.get(game.key).?;
+    try std.testing.expectEqualStrings(expr, loaded.rules.last_roll_expr);
+    try std.testing.expectEqual(total, loaded.rules.last_roll.?.total);
+    try std.testing.expectEqual(rng_state.s, loaded.rules.rngState().s);
+    try std.testing.expectEqual(game.recorded_roll, loaded.recorded_roll);
+}

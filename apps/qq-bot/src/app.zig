@@ -1,0 +1,782 @@
+//! Application wiring: WebSocket runner, optional Webhook server, and replies.
+//!
+//! Transport primitives come from `packages/qq-api`. Actors are keyed by
+//! `(chat_type, openid)`, never Gateway `session_id`.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const config = @import("config.zig");
+const ports = @import("ports.zig");
+const router = @import("router.zig");
+const session_mod = @import("session.zig");
+const live = @import("live.zig");
+const trpg = @import("trpg/engine.zig");
+const aggregate = @import("trpg/aggregate.zig");
+const dedup_mod = @import("runtime/dedup.zig");
+const outbox_mod = @import("runtime/outbox.zig");
+const persist = @import("runtime/persist.zig");
+const clock_mod = @import("runtime/clock.zig");
+const timers_mod = @import("runtime/timers.zig");
+const actor_mod = @import("runtime/actor.zig");
+const log_mod = @import("runtime/log.zig");
+const deliberation_mod = @import("runtime/thinking.zig");
+const tool_tree = @import("trpg/tools.zig");
+
+pub const CrashPoint = enum {
+    none,
+    after_intent,
+    after_commit_before_send,
+    after_send_before_ack,
+};
+
+pub const MockQq = struct {
+    allocator: Allocator,
+    sends: std.ArrayList(Send) = .empty,
+
+    pub const Send = struct {
+        message_id: []u8,
+        content: []u8,
+        msg_seq: i32,
+    };
+
+    pub fn init(allocator: Allocator) MockQq {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *MockQq) void {
+        for (self.sends.items) |send| {
+            self.allocator.free(send.message_id);
+            self.allocator.free(send.content);
+        }
+        self.sends.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn qq(self: *MockQq) ports.Qq {
+        return .{ .ptr = self, .replyFn = reply };
+    }
+
+    fn reply(ptr: *anyopaque, target: ports.ReplyTarget, content: []const u8, msg_seq: i32) ports.QqError!void {
+        const self: *MockQq = @ptrCast(@alignCast(ptr));
+        try self.sends.append(self.allocator, .{
+            .message_id = try self.allocator.dupe(u8, target.message_id),
+            .content = try self.allocator.dupe(u8, content),
+            .msg_seq = msg_seq,
+        });
+    }
+};
+
+pub const App = struct {
+    allocator: Allocator,
+    io: Io,
+    runtime: config.Runtime,
+    secrets: config.Secrets,
+    sessions: session_mod.SessionStore,
+    games: aggregate.Store,
+    content: live.ContentAdapter = .{},
+    model_adapter: ?live.ModelAdapter = null,
+    trpg_live: trpg.Live = .{},
+    qq_session: ?*live.Session = null,
+    qq_adapter: live.QqAdapter = undefined,
+    mock_qq: MockQq = undefined,
+    mock_model: router.MockModel = .{},
+    mock_content: router.MockContent = .{},
+    offline: bool = false,
+    ctx: router.Context = undefined,
+    dedup: dedup_mod.Store,
+    outbox: outbox_mod.Outbox,
+    clock: clock_mod.RealClock,
+    timers: timers_mod.Scheduler,
+    mailbox: actor_mod.Mailbox,
+    pending: std.StringHashMap(router.PendingNav),
+    event_log: log_mod.Log,
+    intents: std.ArrayList([]u8) = .empty,
+    gateway: ?*live.Gateway = null,
+    committed_seq: ?i64 = null,
+    gateway_session: []u8 = &.{},
+    chat_commits: u32 = 0,
+    deliberation: deliberation_mod.Store,
+    model_calls: u32 = 0,
+    tools: tool_tree.Store,
+    crash_point: CrashPoint = .none,
+    persist_on_deinit: bool = true,
+
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        environ: std.process.Environ,
+        runtime: config.Runtime,
+        secrets: config.Secrets,
+    ) !App {
+        const qq_session = try live.Session.create(allocator, io, .{
+            .app_id = secrets.app_id,
+            .client_secret = secrets.app_secret,
+        }, runtime.qq_api_base);
+        errdefer qq_session.destroy();
+
+        var app = try blank(allocator, io, runtime, secrets);
+        app.persist_on_deinit = false;
+        errdefer app.deinit();
+        app.qq_session = qq_session;
+        app.model_adapter = try live.ModelAdapter.init(allocator, io, environ, runtime);
+        app.bindLive();
+        try app.restore();
+        app.persist_on_deinit = true;
+        return app;
+    }
+
+    pub fn initOffline(allocator: Allocator, io: Io, runtime: config.Runtime) !App {
+        var app = try blank(allocator, io, runtime, .{
+            .app_id = "test",
+            .app_secret = "test",
+            .deepseek_api_key = "test",
+        });
+        app.persist_on_deinit = false;
+        errdefer app.deinit();
+        app.offline = true;
+        app.mock_qq = MockQq.init(allocator);
+        app.bindOffline();
+        try app.restore();
+        app.persist_on_deinit = true;
+        return app;
+    }
+
+    fn blank(allocator: Allocator, io: Io, runtime: config.Runtime, secrets: config.Secrets) !App {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .runtime = runtime,
+            .secrets = secrets,
+            .sessions = session_mod.SessionStore.init(allocator, runtime.max_session_turns),
+            .games = aggregate.Store.init(allocator, runtime.prng_seed, runtime.action_timeout_ms, runtime.action_char_limit),
+            .dedup = dedup_mod.Store.init(allocator),
+            .outbox = outbox_mod.Outbox.init(allocator, runtime.outbox_max_chars, runtime.outbox_min_interval_ms),
+            .clock = .{ .io = io },
+            .timers = timers_mod.Scheduler.init(allocator),
+            .mailbox = actor_mod.Mailbox.init(allocator),
+            .pending = std.StringHashMap(router.PendingNav).init(allocator),
+            .event_log = try log_mod.Log.open(allocator, io, runtime.data_dir, runtime.log_segment_records),
+            .deliberation = deliberation_mod.Store.init(allocator),
+            .tools = tool_tree.Store.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *App) void {
+        if (self.persist_on_deinit) self.persistNow() catch {};
+        if (self.model_adapter) |*adapter| adapter.deinit();
+        if (self.offline) self.mock_qq.deinit();
+        self.sessions.deinit();
+        self.games.deinit();
+        self.dedup.deinit();
+        self.outbox.deinit();
+        self.timers.deinit();
+        self.mailbox.deinit();
+        self.pending.deinit();
+        self.event_log.deinit();
+        self.deliberation.deinit();
+        self.tools.deinit();
+        for (self.intents.items) |intent| self.allocator.free(intent);
+        self.intents.deinit(self.allocator);
+        if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
+        if (self.qq_session) |session| session.destroy();
+        self.* = undefined;
+    }
+
+    fn bindLive(self: *App) void {
+        self.qq_adapter = .{ .session = self.qq_session.? };
+        self.ctx = self.makeContext(self.content.content(), self.model_adapter.?.model());
+    }
+
+    fn bindOffline(self: *App) void {
+        self.ctx = self.makeContext(self.mock_content.content(), self.mock_model.model());
+    }
+
+    fn ensureBound(self: *App) void {
+        if (self.offline) self.bindOffline() else self.bindLive();
+    }
+
+    fn makeContext(self: *App, content: ports.Content, model: ports.Model) router.Context {
+        return .{
+            .allocator = self.allocator,
+            .bot_name = self.runtime.bot_name,
+            .content = content,
+            .model = model,
+            .engines = self.trpg_live.engines(),
+            .sessions = &self.sessions,
+            .games = &self.games,
+            .clock = self.clock.clock(),
+            .timers = &self.timers,
+            .pending = &self.pending,
+            .log_message_bodies = self.runtime.log_message_bodies,
+            .persist_delete = self.runtime.persist_delete,
+            .deliberation = &self.deliberation,
+            .event_log = &self.event_log,
+            .model_calls = &self.model_calls,
+            .tools = &self.tools,
+        };
+    }
+
+    fn qqPort(self: *App) ports.Qq {
+        if (self.offline) return self.mock_qq.qq();
+        return self.qq_adapter.qq();
+    }
+
+    pub fn run(self: *App) !void {
+        switch (self.runtime.transport) {
+            .websocket => try self.runWebsocket(),
+            .webhook => try self.runWebhook(),
+        }
+    }
+
+    fn runWebsocket(self: *App) !void {
+        var gateway = live.Gateway{
+            .allocator = self.allocator,
+            .io = self.io,
+            .http = &self.qq_session.?.http,
+            .tokens = &self.qq_session.?.tokens,
+            .api_base = self.runtime.qq_api_base,
+            .options = .{
+                .intents = self.runtime.intents,
+                .shard = .{ self.runtime.shard_id, self.runtime.shard_count },
+                .handler = onGatewayEvent,
+                .handler_ctx = self,
+            },
+        };
+        defer gateway.deinit();
+        self.gateway = &gateway;
+        defer self.gateway = null;
+        if (self.gateway_session.len > 0) {
+            gateway.session_id = try self.allocator.dupe(u8, self.gateway_session);
+            gateway.last_seq = self.committed_seq;
+        }
+        try gateway.run();
+    }
+
+    fn runWebhook(self: *App) !void {
+        var server = try live.webhook.Server.listen(self.allocator, self.io, .{
+            .secret = self.secrets.app_secret,
+            .app_id = self.secrets.app_id,
+            .handler = onWebhookEvent,
+            .handler_ctx = self,
+        }, self.runtime.webhook_bind, self.runtime.webhook_port);
+        defer server.stop();
+        server.serve();
+    }
+
+    fn onGatewayEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const message = live.inboundFromEvent(parsed) orelse return;
+        self.handleAndReply(message) catch {
+            logErr(self.io, "reply failed");
+        };
+    }
+
+    fn onWebhookEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) bool {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const message = live.inboundFromEvent(parsed) orelse return true;
+        self.handleAndReply(message) catch {
+            logErr(self.io, "reply failed");
+            return false;
+        };
+        return true;
+    }
+
+    pub fn handleAndReply(self: *App, message: ports.InboundMessage) !void {
+        self.ensureBound();
+        var seq_buf: [32]u8 = undefined;
+        const keys = dedupKeys(message, &seq_buf);
+        if (self.dedup.lookup(&keys)) |outcome| {
+            if (!outcome.acked) try self.sendStored(message, outcome.reply, outcome.msg_seq);
+            return;
+        }
+
+        const actor_key = try actor_mod.keyFromMessage(self.allocator, message);
+        defer self.allocator.free(actor_key);
+        if (!try self.mailbox.tryEnter(actor_key)) return;
+        defer self.mailbox.leave(actor_key);
+
+        try self.recordIntent("model", message.message_id);
+        try self.persistNow();
+        if (self.crash_point == .after_intent) return error.SimulatedCrash;
+        const reply = router.handle(&self.ctx, message) catch {
+            const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
+            defer self.allocator.free(fallback);
+            try self.commitAndSend(message, keys, fallback);
+            return;
+        };
+        defer self.allocator.free(reply);
+        try self.commitAndSend(message, keys, reply);
+        try self.drainTimers();
+        if (message.sequence) |seq| self.committed_seq = seq;
+        if (self.gateway) |gateway| {
+            if (gateway.session_id) |sid| {
+                if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
+                self.gateway_session = try self.allocator.dupe(u8, sid);
+            }
+        }
+        try self.persistNow();
+    }
+
+    fn commitAndSend(self: *App, message: ports.InboundMessage, keys: [4][]const u8, reply: []const u8) !void {
+        try self.dedup.record(&keys, reply);
+        try self.recordIntent("qq", message.message_id);
+        const commit_payload = try std.fmt.allocPrint(self.allocator, "{s}\t{s}\t{s}\t{s}\t{s}", .{
+            keys[0],
+            keys[1],
+            keys[2],
+            keys[3],
+            reply,
+        });
+        defer self.allocator.free(commit_payload);
+        _ = try self.event_log.append("commit", commit_payload);
+        try persist.appendJournal(self.io, self.runtime.data_dir, commit_payload);
+        try self.outbox.enqueue(.{
+            .kind = message.kind,
+            .user_openid = message.user_openid,
+            .group_openid = message.group_openid,
+            .message_id = message.message_id,
+        }, reply);
+        if (self.outbox.items.items.len > 0) {
+            self.dedup.setSeq(&keys, self.outbox.items.items[self.outbox.items.items.len - 1].msg_seq);
+        }
+        self.chat_commits += 1;
+        try self.persistNow();
+        if (self.crash_point == .after_commit_before_send) return error.SimulatedCrash;
+        try self.drainOutbox();
+        self.dedup.markAcked(&keys);
+        try self.persistNow();
+    }
+
+    fn drainTimers(self: *App) !void {
+        while (self.timers.due(self.clock.clock().nowMs())) |timer| {
+            const session = try self.sessions.open(timer.host_key);
+            const reply = try router.finishTimeout(&self.ctx, session, timer.host_key) orelse continue;
+            defer self.allocator.free(reply);
+            const target = targetFromChannel(timer.host_key, session);
+            try self.outbox.enqueue(target, reply);
+            try self.persistNow();
+            try self.drainOutbox();
+        }
+    }
+
+    fn drainOutbox(self: *App) !void {
+        while (self.outbox.items.items.len > 0) {
+            const now = self.clock.clock().nowMs();
+            if (!self.outbox.ready(now)) break;
+            const item = self.outbox.peek().?;
+            try self.qqPort().reply(item.target, item.content, item.msg_seq);
+            self.outbox.markSent(now);
+            try self.persistNow();
+            if (self.crash_point == .after_send_before_ack) return error.SimulatedCrash;
+            const sent = self.outbox.pop().?;
+            self.dedup.markAcked(&.{sent.message_id_owned});
+            outbox_mod.freeItem(self.allocator, sent);
+        }
+    }
+
+    fn sendStored(self: *App, message: ports.InboundMessage, content: []const u8, msg_seq: i32) !void {
+        try self.qqPort().reply(.{
+            .kind = message.kind,
+            .user_openid = message.user_openid,
+            .group_openid = message.group_openid,
+            .message_id = message.message_id,
+        }, content, msg_seq);
+    }
+
+    fn recordIntent(self: *App, kind: []const u8, key: []const u8) !void {
+        const line = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ kind, key });
+        try self.intents.append(self.allocator, line);
+        _ = try self.event_log.append("intent", line);
+    }
+
+    fn persistNow(self: *App) !void {
+        const sessions = try self.sessions.encode(self.allocator);
+        defer self.allocator.free(sessions);
+        const history = try self.sessions.encodeHistory(self.allocator);
+        defer self.allocator.free(history);
+        const channels = try self.sessions.encodeChannels(self.allocator);
+        defer self.allocator.free(channels);
+        const dedup = try self.dedup.encode(self.allocator);
+        defer self.allocator.free(dedup);
+        const games = try self.games.encode(self.allocator);
+        defer self.allocator.free(games);
+        const outbox = try self.outbox.encode(self.allocator);
+        defer self.allocator.free(outbox);
+        const timers = try self.timers.encode(self.allocator);
+        defer self.allocator.free(timers);
+        const intents = try encodeIntents(self.allocator, self.intents.items);
+        defer self.allocator.free(intents);
+        const deliberation = try self.deliberation.encode(self.allocator);
+        defer self.allocator.free(deliberation);
+        const tools = try self.tools.encode(self.allocator);
+        defer self.allocator.free(tools);
+        const bytes = try persist.encodeSnapshot(self.allocator, .{
+            .prng_seed = self.runtime.prng_seed,
+            .prng_draws = self.games.prng_draws,
+            .dedup = dedup,
+            .sessions = sessions,
+            .games = games,
+            .outbox = outbox,
+            .gateway_session = self.gateway_session,
+            .gateway_seq = self.committed_seq orelse 0,
+            .log_seq = if (self.event_log.next_seq == 0) 0 else self.event_log.next_seq - 1,
+            .channels = channels,
+            .history = history,
+            .timers = timers,
+            .intents = intents,
+            .deliberation = deliberation,
+            .tools = tools,
+        });
+        defer self.allocator.free(bytes);
+        try persist.saveAtomic(self.io, self.runtime.data_dir, bytes);
+        var it = self.sessions.sessions.iterator();
+        while (it.next()) |entry| {
+            const session = entry.value_ptr.*;
+            if (session.active_game_id) |game_id| {
+                try persist.saveChannel(self.io, self.runtime.data_dir, session.key, game_id);
+            }
+        }
+    }
+
+    pub fn restore(self: *App) !void {
+        self.ensureBound();
+        try persist.recoverJournal(self.io, self.allocator, self.runtime.data_dir);
+        var snapshot_seq: u64 = 0;
+        if (try persist.loadValid(self.io, self.allocator, self.runtime.data_dir)) |loaded| {
+            defer self.allocator.free(loaded.bytes);
+            snapshot_seq = loaded.snapshot.log_seq;
+            if (loaded.snapshot.sessions.len > 0) try self.sessions.load(loaded.snapshot.sessions);
+            if (loaded.snapshot.history.len > 0 and loaded.snapshot.sessions.len == 0) try self.sessions.load(loaded.snapshot.history);
+            if (loaded.snapshot.channels.len > 0) try self.sessions.loadChannels(loaded.snapshot.channels);
+            if (loaded.snapshot.games.len > 0) try self.games.load(loaded.snapshot.games);
+            if (loaded.snapshot.dedup.len > 0) try self.dedup.load(loaded.snapshot.dedup);
+            if (loaded.snapshot.outbox.len > 0) try self.outbox.load(loaded.snapshot.outbox);
+            if (loaded.snapshot.timers.len > 0) try self.timers.load(loaded.snapshot.timers);
+            if (loaded.snapshot.intents.len > 0) try loadIntents(self, loaded.snapshot.intents);
+            if (loaded.snapshot.deliberation.len > 0) try self.deliberation.load(loaded.snapshot.deliberation);
+            if (loaded.snapshot.tools.len > 0) try self.tools.load(loaded.snapshot.tools);
+            if (loaded.snapshot.gateway_session.len > 0) {
+                if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
+                self.gateway_session = try self.allocator.dupe(u8, loaded.snapshot.gateway_session);
+            }
+            if (loaded.snapshot.gateway_seq != 0) self.committed_seq = loaded.snapshot.gateway_seq;
+        }
+        var replay = Replay{ .app = self };
+        try self.event_log.replayAfter(self.allocator, snapshot_seq, &replay);
+        try self.drainTimers();
+        try self.drainOutbox();
+    }
+};
+
+const Replay = struct {
+    app: *App,
+
+    pub fn visit(replay: *@This(), kind: []const u8, payload: []const u8) !void {
+        if (std.mem.eql(u8, kind, "deliberation")) {
+            try replayDeliberation(replay.app, payload);
+            return;
+        }
+        if (std.mem.eql(u8, kind, "intent")) {
+            try rememberIntent(replay.app, payload);
+            return;
+        }
+        if (std.mem.eql(u8, kind, "commit")) {
+            try replayCommit(replay.app, payload);
+        }
+    }
+};
+
+fn replayDeliberation(app: *App, payload: []const u8) !void {
+    const first = std.mem.indexOfScalar(u8, payload, '\t') orelse return;
+    const rest = payload[first + 1 ..];
+    if (std.mem.indexOfScalar(u8, rest, '\t')) |second| {
+        const kind = std.meta.stringToEnum(deliberation_mod.Kind, rest[0..second]) orelse .narration_plan;
+        try app.deliberation.recordKind(payload[0..first], kind, rest[second + 1 ..]);
+    } else {
+        try app.deliberation.record(payload[0..first], rest);
+    }
+}
+
+fn replayCommit(app: *App, payload: []const u8) !void {
+    var parts = std.mem.splitScalar(u8, payload, '\t');
+    const event_id = parts.next() orelse return;
+    const msg_id = parts.next() orelse payload;
+    const msg_idx = parts.next() orelse "";
+    const seq_key = parts.next() orelse "";
+    const reply = parts.rest();
+    const keys = [_][]const u8{ event_id, msg_id, msg_idx, seq_key };
+    if (app.dedup.lookup(&keys) != null) return;
+    try app.dedup.record(&keys, if (reply.len > 0) reply else "");
+}
+
+fn dedupKeys(message: ports.InboundMessage, seq_buf: *[32]u8) [4][]const u8 {
+    var keys = [_][]const u8{ message.event_id, message.message_id, message.msg_idx, "" };
+    if (message.inbound_msg_seq) |seq| {
+        keys[3] = std.fmt.bufPrint(seq_buf, "seq:{d}", .{seq}) catch "";
+    }
+    return keys;
+}
+
+fn rememberIntent(app: *App, payload: []const u8) !void {
+    for (app.intents.items) |intent| {
+        if (std.mem.eql(u8, intent, payload)) return;
+    }
+    try app.intents.append(app.allocator, try app.allocator.dupe(u8, payload));
+}
+
+fn loadIntents(app: *App, bytes: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try rememberIntent(app, line);
+    }
+}
+
+fn encodeIntents(allocator: Allocator, intents: []const []u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (intents) |intent| {
+        try out.appendSlice(allocator, intent);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn targetFromChannel(channel_key: []const u8, session: *session_mod.Session) ports.ReplyTarget {
+    const message_id = if (session.active_game_id) |_| "timeout" else "timeout";
+    _ = message_id;
+    if (std.mem.startsWith(u8, channel_key, "group:")) {
+        return .{
+            .kind = .group,
+            .group_openid = channel_key["group:".len..],
+            .message_id = "timeout",
+        };
+    }
+    const user = if (std.mem.startsWith(u8, channel_key, "c2c:")) channel_key["c2c:".len..] else channel_key;
+    return .{
+        .kind = .c2c,
+        .user_openid = user,
+        .message_id = "timeout",
+    };
+}
+
+fn logErr(io: Io, message: []const u8) void {
+    var buf: [256]u8 = undefined;
+    var writer = Io.File.Writer.init(.stderr(), io, &buf);
+    writer.interface.print("{s}\n", .{message}) catch {};
+    writer.interface.flush() catch {};
+}
+
+fn testRuntime(data_dir: []const u8) config.Runtime {
+    return .{
+        .data_dir = data_dir,
+        .outbox_min_interval_ms = 0,
+        .max_session_turns = 8,
+    };
+}
+
+test "restore fails closed when both snapshots are corrupt" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-help",
+            .content = "/help",
+            .user_openid = "u1",
+            .event_id = "e-help",
+        });
+    }
+    const current = try std.fmt.allocPrint(std.testing.allocator, "{s}/snapshot.json", .{dir_path});
+    defer std.testing.allocator.free(current);
+    const previous = try std.fmt.allocPrint(std.testing.allocator, "{s}/snapshot.prev", .{dir_path});
+    defer std.testing.allocator.free(previous);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = current, .data = "bad" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = previous, .data = "also-bad" });
+    try std.testing.expectError(error.CorruptSnapshot, App.initOffline(std.testing.allocator, io, runtime));
+}
+
+test "duplicate inbound after restart returns the original reply" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const message = ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-dup",
+        .content = "hello",
+        .user_openid = "u1",
+        .event_id = "e-dup",
+        .msg_idx = "idx-dup",
+    };
+    var first_reply: []u8 = undefined;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(message);
+        try std.testing.expectEqual(@as(u32, 1), app.mock_model.calls);
+        first_reply = try std.testing.allocator.dupe(u8, app.mock_qq.sends.items[0].content);
+    }
+    defer std.testing.allocator.free(first_reply);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try app.handleAndReply(message);
+    try std.testing.expectEqual(@as(u32, 0), app.mock_model.calls);
+    try std.testing.expectEqual(@as(usize, 0), app.mock_qq.sends.items.len);
+    try std.testing.expectEqualStrings(first_reply, app.dedup.lookup(&.{"m-dup"}).?.reply);
+}
+
+test "crash after intent restores the intent and processes once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const message = ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-intent",
+        .content = "hello",
+        .user_openid = "u1",
+        .event_id = "e-intent",
+    };
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        app.crash_point = .after_intent;
+        app.persist_on_deinit = true;
+        try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(message));
+        try std.testing.expect(app.intents.items.len >= 1);
+        app.deinit();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.intents.items.len >= 1);
+    try app.handleAndReply(message);
+    try std.testing.expectEqual(@as(u32, 1), app.mock_model.calls);
+    try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
+}
+
+test "crash before send retries the same msg_seq" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const message = ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-seq",
+        .content = "/help",
+        .user_openid = "u1",
+        .event_id = "e-seq",
+    };
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        app.crash_point = .after_commit_before_send;
+        try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(message));
+        try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
+        try std.testing.expectEqual(@as(i32, 1), app.outbox.items.items[0].msg_seq);
+        app.deinit();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.mock_qq.sends.items.len >= 1);
+    try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
+}
+
+test "crash after send retries the same msg_seq" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const message = ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-ack",
+        .content = "/help",
+        .user_openid = "u1",
+        .event_id = "e-ack",
+        .inbound_msg_seq = 4,
+    };
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        app.crash_point = .after_send_before_ack;
+        try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(message));
+        try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
+        try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
+        try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
+        app.deinit();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.mock_qq.sends.items.len >= 1);
+    try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
+    try app.handleAndReply(message);
+    try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
+}
+
+test "truncated segmented log still restores committed chat" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-trunc",
+            .content = "/help",
+            .user_openid = "u1",
+            .event_id = "e-trunc",
+        });
+    }
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/seg-0001.log", .{dir_path});
+    defer std.testing.allocator.free(path);
+    const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    const end = try file.length(io);
+    try file.writePositionalAll(io, "99|commit|torn", end);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.dedup.lookup(&.{"m-trunc"}) != null);
+}
+
+test "corrupt current snapshot restores previous committed state" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-prev",
+            .content = "/help",
+            .user_openid = "u1",
+            .event_id = "e-prev",
+        });
+        try app.persistNow();
+    }
+    const current = try std.fmt.allocPrint(std.testing.allocator, "{s}/snapshot.json", .{dir_path});
+    defer std.testing.allocator.free(current);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = current, .data = "corrupt" });
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.dedup.lookup(&.{"m-prev"}) != null);
+}

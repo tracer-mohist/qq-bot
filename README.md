@@ -1,10 +1,10 @@
 # qq-bot
 
-QQ Bot written in Zig. The repository is a monorepo. Runtime applications and libraries are reserved for later work. The current tree provides workspace orchestration, repository governance, and runtime content.
+QQ Bot written in Zig. The repository is a monorepo with a deployable application and reusable libraries.
 
 ## Status
 
-Phase 1 is in place: root build orchestration, package roots, and `internal/repo-check`. `packages/trpg-core` is the deterministic TRPG rules engine. `packages/bot-content` provides DeepSeek prompts, QQ user copy, typed content keys, and placeholder formatting. `packages/scenario-pack` provides built-in worlds, rulebook templates, and scenarios. `packages/narrative-engine` is the narrative state-machine library. The QQ API client, DeepSeek client, and bot application are stubs.
+`apps/qq-bot` handles C2C and group @ messages. The default transport is the QQ WebSocket gateway. Webhook callbacks are optional and selected in `config/runtime.zon`. Runtime secrets come only from `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and `DEEPSEEK_API_KEY`. `packages/trpg-core` is the deterministic TRPG rules engine. `packages/bot-content` provides DeepSeek prompts, QQ user copy, typed content keys, and placeholder formatting. `packages/scenario-pack` provides built-in worlds, rulebook templates, and scenarios. `packages/narrative-engine` is the narrative state-machine library. `packages/qq-api` and `packages/deepseek` provide the QQ and DeepSeek clients.
 
 ## Layout
 
@@ -18,6 +18,16 @@ Phase 1 is in place: root build orchestration, package roots, and `internal/repo
 ## Requirements
 
 - Zig 0.17.1, as recorded in [`.zig-version`](.zig-version)
+- Environment variables `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and `DEEPSEEK_API_KEY`
+
+## Run
+
+```sh
+zig build
+./zig-out/bin/qq-bot
+```
+
+Transport mode and other non-secret defaults live in [`config/runtime.zon`](config/runtime.zon).
 
 ## Verify
 

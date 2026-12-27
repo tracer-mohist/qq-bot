@@ -7,10 +7,14 @@
         .qq_api = .{ .path = "../../packages/qq-api" },
         .deepseek = .{ .path = "../../packages/deepseek" },
         .bot_content = .{ .path = "../../packages/bot-content" },
+        .trpg_core = .{ .path = "../../packages/trpg-core" },
+        .scenario_pack = .{ .path = "../../packages/scenario-pack" },
+        .narrative_engine = .{ .path = "../../packages/narrative-engine" },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "tests",
     },
 }
