@@ -95,6 +95,20 @@ pub const ParsedResult = struct {
     }
 };
 
+/// REST send outcome. `.rejected` keeps HTTP status and `err_code` for the caller.
+pub const SendOutcome = union(enum) {
+    sent: ParsedResult,
+    rejected: ApiError,
+
+    pub fn deinit(self: *SendOutcome) void {
+        switch (self.*) {
+            .sent => self.sent.deinit(),
+            .rejected => self.rejected.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
 pub const Error = error{
     InvalidOpenId,
     InvalidSuggestPrompt,
@@ -125,7 +139,7 @@ pub const Client = struct {
     api_base: []const u8 = default_api_base,
     max_attempts: u8 = 3,
 
-    pub fn sendC2c(self: *Client, user_openid: []const u8, message: OutgoingMessage) !ParsedResult {
+    pub fn sendC2c(self: *Client, user_openid: []const u8, message: OutgoingMessage) !SendOutcome {
         try validateOpenId(user_openid);
         try validateSuggest(message.suggest_prompt);
         try validateReplyKeys(message.msg_id, message.event_id);
@@ -134,7 +148,7 @@ pub const Client = struct {
         return self.postJson(path, message);
     }
 
-    pub fn sendGroup(self: *Client, group_openid: []const u8, message: OutgoingMessage) !ParsedResult {
+    pub fn sendGroup(self: *Client, group_openid: []const u8, message: OutgoingMessage) !SendOutcome {
         try validateOpenId(group_openid);
         try validateSuggest(message.suggest_prompt);
         try validateReplyKeys(message.msg_id, message.event_id);
@@ -143,7 +157,7 @@ pub const Client = struct {
         return self.postJson(path, message);
     }
 
-    pub fn replyC2c(self: *Client, user_openid: []const u8, msg_id: []const u8, content: []const u8, msg_seq: i32) !ParsedResult {
+    pub fn replyC2c(self: *Client, user_openid: []const u8, msg_id: []const u8, content: []const u8, msg_seq: i32) !SendOutcome {
         return self.sendC2c(user_openid, .{
             .msg_type = 0,
             .content = content,
@@ -152,7 +166,7 @@ pub const Client = struct {
         });
     }
 
-    pub fn replyGroup(self: *Client, group_openid: []const u8, msg_id: []const u8, content: []const u8, msg_seq: i32) !ParsedResult {
+    pub fn replyGroup(self: *Client, group_openid: []const u8, msg_id: []const u8, content: []const u8, msg_seq: i32) !SendOutcome {
         return self.sendGroup(group_openid, .{
             .msg_type = 0,
             .content = content,
@@ -161,7 +175,7 @@ pub const Client = struct {
         });
     }
 
-    pub fn sendC2cStream(self: *Client, user_openid: []const u8, chunk: StreamChunk) !ParsedResult {
+    pub fn sendC2cStream(self: *Client, user_openid: []const u8, chunk: StreamChunk) !SendOutcome {
         try validateOpenId(user_openid);
         try validateSuggest(chunk.suggest_prompt);
         try validateReplyKeys(chunk.msg_id, chunk.event_id);
@@ -170,7 +184,7 @@ pub const Client = struct {
         return self.postJson(path, chunk);
     }
 
-    fn postJson(self: *Client, path: []const u8, payload: anytype) !ParsedResult {
+    fn postJson(self: *Client, path: []const u8, payload: anytype) !SendOutcome {
         var body_writer: std.Io.Writer.Allocating = .init(self.allocator);
         defer body_writer.deinit();
         try std.json.Stringify.value(payload, .{ .emit_null_optional_fields = false }, &body_writer.writer);
@@ -220,10 +234,12 @@ pub const Client = struct {
                     try backoff(self.io, attempt);
                     continue;
                 }
-                return error.ApiRejected;
+                const rejected = api_err;
+                parsed_err = null;
+                return .{ .rejected = rejected };
             }
 
-            return parseSendResult(self.allocator, response_writer.written());
+            return .{ .sent = try parseSendResult(self.allocator, response_writer.written()) };
         }
         return error.RequestFailed;
     }
@@ -448,6 +464,8 @@ const MockState = struct {
     last_body_len: usize = 0,
     fail_token_once: bool = false,
     expire_token_once: bool = false,
+    reject_status: std.http.Status = .ok,
+    reject_body: ?[]const u8 = null,
     stop: std.atomic.Value(bool) = .init(false),
 };
 
@@ -513,6 +531,12 @@ fn handleMock(state: *MockState, stream: std.Io.net.Stream) !void {
                     .keep_alive = keep_alive,
                     .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
                 });
+            } else if (state.reject_body) |body| {
+                try request.respond(body, .{
+                    .status = state.reject_status,
+                    .keep_alive = keep_alive,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
             } else {
                 try request.respond("{\"id\":\"msg_1\",\"timestamp\":\"2026-07-21T10:30:00+08:00\"}", .{
                     .keep_alive = keep_alive,
@@ -572,11 +596,11 @@ test "token fetch and C2C send against local mock" {
         .max_attempts = 2,
     };
 
-    var sent = try client.sendC2c("USEROPENID", .{
+    var sent = try expectSent(try client.sendC2c("USEROPENID", .{
         .content = "hello",
         .msg_id = "ROBOT1.0_x",
         .msg_seq = 1,
-    });
+    }));
     defer sent.deinit();
     try std.testing.expectEqualStrings("msg_1", sent.result.id);
     try std.testing.expectEqualStrings("/v2/users/USEROPENID/messages", state.last_path[0..state.last_path_len]);
@@ -624,11 +648,11 @@ test "group send and stream send paths" {
         .api_base = api_base,
     };
 
-    var group = try client.sendGroup("GROUPOPENID", .{ .content = "hi", .msg_id = "m", .msg_seq = 1 });
+    var group = try expectSent(try client.sendGroup("GROUPOPENID", .{ .content = "hi", .msg_id = "m", .msg_seq = 1 }));
     defer group.deinit();
     try std.testing.expectEqualStrings("/v2/groups/GROUPOPENID/messages", state.last_path[0..state.last_path_len]);
 
-    var stream = try client.sendC2cStream("USEROPENID", .{
+    var stream = try expectSent(try client.sendC2cStream("USEROPENID", .{
         .input_mode = "append",
         .input_state = 1,
         .index = 0,
@@ -636,7 +660,7 @@ test "group send and stream send paths" {
         .content_raw = "part",
         .msg_id = "m",
         .msg_seq = 1,
-    });
+    }));
     defer stream.deinit();
     try std.testing.expectEqualStrings("/v2/users/USEROPENID/stream_messages", state.last_path[0..state.last_path_len]);
 }
@@ -676,7 +700,7 @@ test "refresh token after 40011027" {
         .max_attempts = 3,
     };
 
-    var sent = try client.sendC2c("USEROPENID", .{ .content = "hello", .msg_id = "m", .msg_seq = 1 });
+    var sent = try expectSent(try client.sendC2c("USEROPENID", .{ .content = "hello", .msg_id = "m", .msg_seq = 1 }));
     defer sent.deinit();
     try std.testing.expectEqual(@as(u32, 2), state.token_hits.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), state.send_hits.load(.acquire));
@@ -714,6 +738,36 @@ fn stopMock(state: *MockState, port: u16, thread: std.Thread) void {
     thread.join();
 }
 
+fn expectSent(outcome: SendOutcome) !ParsedResult {
+    switch (outcome) {
+        .sent => |parsed| return parsed,
+        .rejected => |api_err| {
+            var rejected = api_err;
+            rejected.deinit();
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectRejected(outcome: SendOutcome, http_status: u16, err_code: ?i64) !ApiError {
+    switch (outcome) {
+        .rejected => |api_err| {
+            errdefer {
+                var rejected = api_err;
+                rejected.deinit();
+            }
+            try std.testing.expectEqual(http_status, api_err.http_status);
+            try std.testing.expectEqual(err_code, api_err.err_code);
+            return api_err;
+        },
+        .sent => |parsed| {
+            var sent = parsed;
+            sent.deinit();
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
 test "C2C reply path sends msg_id and msg_seq" {
     const io = std.testing.io;
     var state: MockState = .{ .io = io, .server = undefined };
@@ -743,14 +797,14 @@ test "C2C reply path sends msg_id and msg_seq" {
     };
 
     var seq: ReplySeq = .{};
-    var first = try client.replyC2c("USEROPENID", "ROBOT1.0_c2c", "pong", seq.next());
+    var first = try expectSent(try client.replyC2c("USEROPENID", "ROBOT1.0_c2c", "pong", seq.next()));
     defer first.deinit();
     try std.testing.expectEqualStrings("/v2/users/USEROPENID/messages", state.last_path[0..state.last_path_len]);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_id\":\"ROBOT1.0_c2c\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_seq\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"content\":\"pong\"") != null);
 
-    var second = try client.replyC2c("USEROPENID", "ROBOT1.0_c2c", "pong-2", seq.next());
+    var second = try expectSent(try client.replyC2c("USEROPENID", "ROBOT1.0_c2c", "pong-2", seq.next()));
     defer second.deinit();
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_seq\":2") != null);
 }
@@ -783,7 +837,7 @@ test "group reply path sends msg_id and msg_seq" {
         .api_base = api_base,
     };
 
-    var replied = try client.replyGroup("GROUPOPENID", "ROBOT1.0_grp", "ack", 1);
+    var replied = try expectSent(try client.replyGroup("GROUPOPENID", "ROBOT1.0_grp", "ack", 1));
     defer replied.deinit();
     try std.testing.expectEqualStrings("/v2/groups/GROUPOPENID/messages", state.last_path[0..state.last_path_len]);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_id\":\"ROBOT1.0_grp\"") != null);
@@ -819,12 +873,12 @@ test "quoted C2C reply sends message_reference" {
         .api_base = api_base,
     };
 
-    var sent = try client.sendC2c("USEROPENID", .{
+    var sent = try expectSent(try client.sendC2c("USEROPENID", .{
         .content = "quoted-reply",
         .msg_id = "ROBOT1.0_c2c",
         .msg_seq = 1,
         .message_reference = .{ .message_id = "REFIDX_1==" },
-    });
+    }));
     defer sent.deinit();
     try std.testing.expectEqualStrings("/v2/users/USEROPENID/messages", state.last_path[0..state.last_path_len]);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"message_id\":\"REFIDX_1==\"") != null);
@@ -850,4 +904,80 @@ test "reply helpers reject empty openid" {
     };
     try std.testing.expectError(error.InvalidOpenId, client.replyC2c("", "m", "hi", 1));
     try std.testing.expectError(error.InvalidOpenId, client.replyGroup("a/b", "m", "hi", 1));
+}
+
+test "rejected send exposes http status and err_code" {
+    const io = std.testing.io;
+    var state: MockState = .{
+        .io = io,
+        .server = undefined,
+        .reject_status = .ok,
+        .reject_body = "{\"err_code\":40054005,\"message\":\"duplicate\",\"trace_id\":\"rej-1\"}",
+    };
+    const port = try startMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, mockServe, .{&state});
+    defer stopMock(&state, port, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var client: Client = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .max_attempts = 1,
+    };
+
+    var c2c = try expectRejected(try client.sendC2c("USEROPENID", .{
+        .content = "hello",
+        .msg_id = "ROBOT1.0_x",
+        .msg_seq = 1,
+    }), 200, 40054005);
+    defer c2c.deinit();
+    try std.testing.expectEqualStrings("rej-1", c2c.trace_id.?);
+
+    var reply_c2c = try expectRejected(try client.replyC2c("USEROPENID", "ROBOT1.0_x", "pong", 1), 200, 40054005);
+    defer reply_c2c.deinit();
+
+    var group = try expectRejected(try client.sendGroup("GROUPOPENID", .{
+        .content = "hi",
+        .msg_id = "m",
+        .msg_seq = 1,
+    }), 200, 40054005);
+    defer group.deinit();
+
+    var reply_group = try expectRejected(try client.replyGroup("GROUPOPENID", "ROBOT1.0_grp", "ack", 1), 200, 40054005);
+    defer reply_group.deinit();
+
+    var stream = try expectRejected(try client.sendC2cStream("USEROPENID", .{
+        .input_mode = "append",
+        .input_state = 1,
+        .index = 0,
+        .content_type = "text",
+        .content_raw = "part",
+        .msg_id = "m",
+        .msg_seq = 1,
+    }), 200, 40054005);
+    defer stream.deinit();
+
+    state.reject_status = .too_many_requests;
+    state.reject_body = "{\"err_code\":40011003,\"message\":\"too fast\"}";
+    var limited = try expectRejected(try client.sendC2c("USEROPENID", .{
+        .content = "hello",
+        .msg_id = "ROBOT1.0_x",
+        .msg_seq = 1,
+    }), 429, 40011003);
+    defer limited.deinit();
 }
