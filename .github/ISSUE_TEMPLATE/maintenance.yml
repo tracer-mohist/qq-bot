@@ -1,0 +1,47 @@
+name: Maintenance
+description: Record a project-level maintenance condition.
+title: "maintenance: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An Issue records a maintenance proposition: the current condition, the
+        expected maintained state, and verifiable acceptance criteria.
+  - type: textarea
+    id: current
+    attributes:
+      label: Current condition
+      description: What maintenance condition currently holds?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected state
+      description: What maintained state should hold?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable and verifiable conditions that show the expected state is true.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Observations
+      description: Relevant observations. Keep assumptions and unknowns distinct.
+    validations:
+      required: false
+  - type: textarea
+    id: unknowns
+    attributes:
+      label: Unknowns
+      description: Information that is not yet known.
+    validations:
+      required: false

@@ -1,0 +1,47 @@
+name: Feature
+description: Propose an expected capability or behavior.
+title: "feature: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An Issue records an engineering proposition: the problem, the expected
+        state, and verifiable acceptance criteria. Keep the solution space open.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is missing or hard today? Separate observation from interpretation.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected state
+      description: What should be true when this proposition is satisfied?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable and verifiable conditions that show the expected state is true.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Observations
+      description: Relevant observations. Keep assumptions and unknowns distinct.
+    validations:
+      required: false
+  - type: textarea
+    id: unknowns
+    attributes:
+      label: Unknowns
+      description: Information that is not yet known.
+    validations:
+      required: false
