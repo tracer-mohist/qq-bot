@@ -821,9 +821,58 @@ pub const Game = struct {
         }, true);
     }
 
-    pub fn forkFromCheckpoint(self: *Game, checkpoint_id: u32, confirmed: bool) Error!history.Tree {
-        const child = try self.history.forkFromCheckpoint(checkpoint_id, confirmed);
+    /// Spawn an independent game from a checkpoint and pause this original.
+    pub fn forkFromCheckpoint(self: *Game, checkpoint_id: u32, confirmed: bool) Error!Game {
+        var child = try self.clone();
+        errdefer child.deinit();
+        child.history.deinit();
+        child.history = try self.history.forkFromCheckpoint(checkpoint_id, confirmed);
+        child.paused = false;
         self.paused = true;
+        return child;
+    }
+
+    fn clone(self: *const Game) Error!Game {
+        var child = Game.init(self.allocator, self.catalog, 0);
+        errdefer child.deinit();
+        child.rng = self.rng;
+        child.phase = self.phase;
+        child.round = self.round;
+        child.elapsed_rounds = self.elapsed_rounds;
+        child.actor_len = self.actor_len;
+        child.actors = self.actors;
+        child.action_len = self.action_len;
+        child.task_len = self.task_len;
+        child.crisis_len = self.crisis_len;
+        child.collection_closed = self.collection_closed;
+        child.turn_timer_id = self.turn_timer_id;
+        child.turn_timer_generation = self.turn_timer_generation;
+        child.paused = false;
+
+        var i: u8 = 0;
+        while (i < self.action_len) : (i += 1) {
+            child.actions[i] = .{
+                .actor_id = try child.own(self.actions[i].actor_id),
+                .text = try child.own(self.actions[i].text),
+            };
+        }
+        i = 0;
+        while (i < self.task_len) : (i += 1) {
+            child.tasks[i] = .{
+                .id = try child.own(self.tasks[i].id),
+                .status = self.tasks[i].status,
+            };
+        }
+        i = 0;
+        while (i < self.crisis_len) : (i += 1) {
+            child.crises[i] = .{
+                .id = try child.own(self.crises[i].id),
+                .declared = self.crises[i].declared,
+                .resolved = self.crises[i].resolved,
+            };
+        }
+        if (self.last_tool_name.len > 0) child.last_tool_name = try child.own(self.last_tool_name);
+        if (self.last_tool_payload.len > 0) child.last_tool_payload = try child.own(self.last_tool_payload);
         return child;
     }
 
@@ -1185,4 +1234,36 @@ test "round commit records a history checkpoint" {
     defer child.deinit();
     try std.testing.expect(game.paused);
     try std.testing.expect(game.history.paused);
+    try std.testing.expect(!child.paused);
+    try std.testing.expect(!child.history.paused);
+}
+
+test "checkpoint fork continues independently while the original stays paused" {
+    const allocator = std.testing.allocator;
+    var original = Game.init(allocator, sampleCatalog(), 21);
+    defer original.deinit();
+    try commitAll(&original, &.{
+        .begin_character_creation,
+        .{ .add_character = "ada" },
+        .begin_prologue,
+        .begin_action_collection,
+        .begin_resolution,
+        .finish_resolution,
+    });
+    const checkpoint = original.history.head_id.?;
+    const original_hp = original.actors[0].hp;
+
+    var forked = try original.forkFromCheckpoint(checkpoint, true);
+    defer forked.deinit();
+
+    try std.testing.expect(original.paused);
+    try std.testing.expectError(error.GamePaused, commit(&original, .finish_narration));
+    try std.testing.expectEqual(original_hp, original.actors[0].hp);
+
+    freeResult(allocator, try commit(&forked, .finish_narration));
+    freeResult(allocator, try commit(&forked, .begin_resolution));
+    freeResult(allocator, try commit(&forked, .{ .harm = .{ .actor_id = "ada", .hp = 2 } }));
+    try std.testing.expectEqual(original_hp - 2, forked.actors[0].hp);
+    try std.testing.expectEqual(original_hp, original.actors[0].hp);
+    try std.testing.expect(forked.history.nodeCount() >= original.history.nodeCount());
 }
