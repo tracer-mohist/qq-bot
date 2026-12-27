@@ -161,6 +161,7 @@ fn stopRunner(harness: *Harness, app: *qq_bot.app.App, thread: std.Thread) void 
     if (app.gateway) |gateway| {
         gateway.stop_flag.store(true, .release);
     }
+    harness.qq.dropWebsocket();
     harness.qq.wakeGateway();
     thread.join();
 }
