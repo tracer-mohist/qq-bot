@@ -287,7 +287,7 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
     } else {
         try ctx.games.interpret(game, ctx.model);
     }
-    if (!game.committed) try ctx.games.resolve(game, ctx.engines);
+    if (!game.committed) try ctx.games.resolve(game, ctx.engines, ctx.clock);
     const reply = try ctx.games.narrate(game, ctx.engines, ctx.model);
     errdefer ctx.allocator.free(reply);
     try recordDeliberation(ctx, conv, turn_key, .narration_plan, reply);
@@ -321,9 +321,9 @@ fn recordDeliberation(
 fn rollTool(ctx: *Context, channel_key: []const u8, expr: []const u8) ![]u8 {
     const game = ctx.games.getByChannel(channel_key, null);
     const decision = if (ctx.tools) |tools|
-        try tool_tree.proposeDice(tools, game, expr, ctx.clock, &ctx.games.prng)
+        try tool_tree.proposeDice(tools, ctx.games, game, expr, ctx.clock, &ctx.games.prng)
     else
-        decide_mod.decide(game, .{ .roll = expr }, ctx.clock, &ctx.games.prng, ctx.games.action_char_limit);
+        decide_mod.decide(ctx.games, game, .{ .roll = expr }, ctx.clock, &ctx.games.prng, ctx.games.action_char_limit);
     decide_mod.apply(game, decision.event);
     if (ctx.event_log) |event_log| {
         _ = try event_log.append("tool_intent", expr);
@@ -520,6 +520,34 @@ test "trpg start join begin and resolve a round" {
     });
     defer harness.allocator.free(acted);
     try std.testing.expect(acted.len > 0);
+}
+
+test "roll commits the persisted trpg-core game" {
+    var harness: TestHarness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const started = try handle(&harness.ctx, .{
+        .kind = .group,
+        .message_id = "m-roll-start",
+        .content = "/trpg start lantern",
+        .group_openid = "g-roll",
+        .member_openid = "host",
+    });
+    defer harness.allocator.free(started);
+    const rolled = try handle(&harness.ctx, .{
+        .kind = .group,
+        .message_id = "m-roll",
+        .content = "/roll 1d20",
+        .group_openid = "g-roll",
+        .member_openid = "host",
+    });
+    defer harness.allocator.free(rolled);
+    const game = harness.games.getByChannel("group:g-roll", null).?;
+    try std.testing.expectEqualStrings("rules/dice", game.rules.last_tool_name);
+    try std.testing.expectEqualStrings(rolled, game.rules.last_tool_payload);
+    const eq = std.mem.lastIndexOfScalar(u8, rolled, '=') orelse return error.TestUnexpectedResult;
+    const applied = try std.fmt.parseInt(u32, rolled[eq + 1 ..], 10);
+    try std.testing.expectEqual(applied, game.recorded_roll);
 }
 
 test "group fork requires host confirmation" {

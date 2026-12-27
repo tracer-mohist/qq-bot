@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ports = @import("../ports.zig");
 const clock_mod = @import("../runtime/clock.zig");
+const trpg_core = @import("trpg_core");
 
 pub const Phase = enum {
     lobby,
@@ -46,8 +47,10 @@ pub const Game = struct {
     model_calls: u8 = 0,
     round_id: u32 = 0,
     last_message_id: []u8,
+    rules: trpg_core.Game,
 
     pub fn deinit(self: *Game, allocator: Allocator) void {
+        self.rules.deinit();
         allocator.free(self.key);
         allocator.free(self.channel_key);
         allocator.free(self.scenario_id);
@@ -75,6 +78,8 @@ pub const Store = struct {
     next_game: u32 = 1,
     action_timeout_ms: u32,
     action_char_limit: u32,
+    seed: u64,
+    table_rules: trpg_core.Game,
 
     pub fn init(allocator: Allocator, seed: u64, action_timeout_ms: u32, action_char_limit: u32) Store {
         return .{
@@ -83,6 +88,8 @@ pub const Store = struct {
             .prng = std.Random.DefaultPrng.init(seed),
             .action_timeout_ms = action_timeout_ms,
             .action_char_limit = action_char_limit,
+            .seed = seed,
+            .table_rules = @import("decide.zig").initRules(allocator, seed),
         };
     }
 
@@ -93,6 +100,7 @@ pub const Store = struct {
             self.allocator.destroy(entry.value_ptr.*);
         }
         self.games.deinit();
+        self.table_rules.deinit();
         self.* = undefined;
     }
 
@@ -138,7 +146,9 @@ pub const Store = struct {
             .recorded_narration = try self.allocator.dupe(u8, ""),
             .last_message_id = try self.allocator.dupe(u8, ""),
             .phase = .lobby,
+            .rules = @import("decide.zig").initRules(self.allocator, self.seed +% self.next_game),
         };
+        errdefer game.rules.deinit();
         try game.players.append(self.allocator, .{ .id = try self.allocator.dupe(u8, host_id) });
         try self.games.put(game.key, game);
         return game;
@@ -214,19 +224,15 @@ pub const Store = struct {
         return game.phase == .action_collection and !game.committed and clock.nowMs() >= game.deadline_ms;
     }
 
-    pub fn resolve(self: *Store, game: *Game, engines: ports.Engines) Allocator.Error!void {
+    pub fn resolve(self: *Store, game: *Game, engines: ports.Engines, clock: clock_mod.Clock) !void {
+        _ = engines;
         game.phase = .resolution;
-        const roll = try engines.trpg.roll(self.allocator, "1d100");
-        defer self.allocator.free(roll);
-        const roll_value = parseRollTotal(roll);
-        game.recorded_roll = roll_value;
+        const roll_value = try @import("decide.zig").commitRound(self, game, clock);
         _ = self.draw();
-        const checked = @import("decide.zig").resolveCheck(50, self.prng_draws);
-        _ = checked;
         var summary: std.ArrayList(u8) = .empty;
         errdefer summary.deinit(self.allocator);
         try summary.appendSlice(self.allocator, "resolved ");
-        try summary.appendSlice(self.allocator, roll);
+        try summary.print(self.allocator, "1d100={d}", .{roll_value});
         for (game.actions.items) |action| {
             try summary.appendSlice(self.allocator, " | ");
             try summary.appendSlice(self.allocator, action.player_id);
@@ -375,6 +381,7 @@ pub const Store = struct {
             try appendField(allocator, &out, game.recorded_narration);
             try appendEscaped(allocator, &out, game.last_message_id);
             try out.append(allocator, '\n');
+            try encodeRules(allocator, &out, "R ", game.key, &game.rules);
             for (game.players.items) |player| {
                 try out.appendSlice(allocator, "Y ");
                 try appendField(allocator, &out, game.key);
@@ -389,10 +396,11 @@ pub const Store = struct {
                 try out.append(allocator, '\n');
             }
         }
+        try encodeRules(allocator, &out, "T ", "", &self.table_rules);
         return out.toOwnedSlice(allocator);
     }
 
-    pub fn load(self: *Store, bytes: []const u8) Allocator.Error!void {
+    pub fn load(self: *Store, bytes: []const u8) !void {
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (line.len < 2) continue;
@@ -408,6 +416,14 @@ pub const Store = struct {
             }
             if (std.mem.startsWith(u8, line, "G ")) {
                 try self.loadGame(line[2..]);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "R ")) {
+                try self.loadRules(line[2..], false);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "T ")) {
+                try self.loadRules(line[2..], true);
                 continue;
             }
             if (std.mem.startsWith(u8, line, "Y ")) {
@@ -488,8 +504,30 @@ pub const Store = struct {
             .model_calls = model_calls,
             .round_id = round_id,
             .last_message_id = last_message,
+            .rules = @import("decide.zig").initRules(self.allocator, self.seed +% self.next_game),
         };
+        errdefer game.rules.deinit();
         try self.games.put(game.key, game);
+    }
+
+    fn loadRules(self: *Store, line: []const u8, table: bool) !void {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const key = if (table) "" else try unescape(self.allocator, fields.next() orelse return);
+        defer if (!table) self.allocator.free(key);
+        const meta = fields.next() orelse return;
+        const tool_name = try unescape(self.allocator, fields.next() orelse "");
+        defer self.allocator.free(tool_name);
+        const tool_payload = try unescape(self.allocator, fields.rest());
+        defer self.allocator.free(tool_payload);
+        var parts = std.mem.splitScalar(u8, meta, ' ');
+        const phase = parts.next() orelse "lobby";
+        var rng_state = trpg_core.RngState{ .s = .{ 0, 0, 0, 0 } };
+        rng_state.s[0] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[1] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        const rules = if (table) &self.table_rules else &(self.games.get(key) orelse return).rules;
+        try @import("decide.zig").restoreRules(rules, phase, rng_state, tool_name, tool_payload);
     }
 
     fn transferHostToNext(self: *Store, game: *Game) void {
@@ -550,9 +588,26 @@ fn activeCount(game: *const Game) usize {
     return count;
 }
 
-fn parseRollTotal(text: []const u8) u32 {
-    const eq = std.mem.lastIndexOfScalar(u8, text, '=') orelse return 0;
-    return std.fmt.parseInt(u32, text[eq + 1 ..], 10) catch 0;
+fn encodeRules(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    prefix: []const u8,
+    key: []const u8,
+    rules: *const trpg_core.Game,
+) Allocator.Error!void {
+    const rng = rules.rngState();
+    try out.appendSlice(allocator, prefix);
+    if (key.len > 0) try appendField(allocator, out, key);
+    try out.print(allocator, "{s} {d} {d} {d} {d}\t", .{
+        @tagName(rules.phase),
+        rng.s[0],
+        rng.s[1],
+        rng.s[2],
+        rng.s[3],
+    });
+    try appendField(allocator, out, rules.last_tool_name);
+    try appendEscaped(allocator, out, rules.last_tool_payload);
+    try out.append(allocator, '\n');
 }
 
 fn clearActions(allocator: Allocator, game: *Game) void {
@@ -612,8 +667,10 @@ test "recorded roll survives snapshot restore" {
     try std.testing.expect(store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
     var live: @import("engine.zig").Live = .{};
-    try store.resolve(game, live.engines());
+    try store.resolve(game, live.engines(), clock.clock());
     const roll = game.recorded_roll;
+    try std.testing.expect(roll >= 1 and roll <= 100);
+    try std.testing.expectEqualStrings("rules/check", game.rules.last_tool_name);
     const encoded = try store.encode(std.testing.allocator);
     defer std.testing.allocator.free(encoded);
     var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
@@ -621,5 +678,23 @@ test "recorded roll survives snapshot restore" {
     try restored.load(encoded);
     const loaded = restored.get(game.key).?;
     try std.testing.expectEqual(roll, loaded.recorded_roll);
+    try std.testing.expectEqualStrings("rules/check", loaded.rules.last_tool_name);
+    try std.testing.expectEqualStrings(game.rules.last_tool_payload, loaded.rules.last_tool_payload);
     try std.testing.expectEqual(store.prng_draws, restored.prng_draws);
+}
+
+test "round resolve commits recorded_roll through persisted trpg-core apply" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(store.begin(game, clock.clock()));
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    var live: @import("engine.zig").Live = .{};
+    try store.resolve(game, live.engines(), clock.clock());
+    try std.testing.expectEqualStrings("rules/check", game.rules.last_tool_name);
+    try std.testing.expect(game.rules.phase == .resolution);
+    const eq = std.mem.lastIndexOfScalar(u8, game.rules.last_tool_payload, '=') orelse return error.TestUnexpectedResult;
+    const applied = try std.fmt.parseInt(u32, game.rules.last_tool_payload[eq + 1 ..], 10);
+    try std.testing.expectEqual(applied, game.recorded_roll);
 }
