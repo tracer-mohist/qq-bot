@@ -1,7 +1,7 @@
 //! Single-writer TRPG game aggregate owned by the application.
 //!
-//! `packages/trpg-core` decides dice and checks. The model may interpret
-//! and narrate, but a committed round is persisted before narration.
+//! `packages/trpg-core` decides dice and checks. The model may narrate
+//! a committed round, and that round is persisted before narration.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -46,7 +46,6 @@ pub const Game = struct {
     recorded_roll: u32 = 0,
     model_calls: u8 = 0,
     round_id: u32 = 0,
-    last_message_id: []u8,
     rules: trpg_core.Game,
     retired_rules: ?trpg_core.Game = null,
     rule_defs: [trpg_core.session.max_characters]trpg_core.CharacterDef = undefined,
@@ -62,7 +61,6 @@ pub const Game = struct {
         allocator.free(self.host_id);
         allocator.free(self.last_resolution);
         allocator.free(self.recorded_narration);
-        allocator.free(self.last_message_id);
         for (self.players.items) |player| allocator.free(player.id);
         self.players.deinit(allocator);
         for (self.actions.items) |action| {
@@ -146,7 +144,6 @@ pub const Store = struct {
             .host_id = try self.allocator.dupe(u8, host_id),
             .last_resolution = try self.allocator.dupe(u8, ""),
             .recorded_narration = try self.allocator.dupe(u8, ""),
-            .last_message_id = try self.allocator.dupe(u8, ""),
             .phase = .lobby,
             .rules = @import("decide.zig").initRules(self.allocator, self.seed +% self.next_game),
         };
@@ -159,7 +156,9 @@ pub const Store = struct {
 
     pub fn getByChannel(self: *Store, channel_key: []const u8, active_game_id: ?[]const u8) ?*Game {
         if (active_game_id) |id| {
-            if (self.games.get(id)) |game| return game;
+            if (self.games.get(id)) |game| {
+                if (std.mem.eql(u8, game.channel_key, channel_key)) return game;
+            }
         }
         var it = self.games.iterator();
         while (it.next()) |entry| {
@@ -167,10 +166,6 @@ pub const Store = struct {
             if (!game.paused and std.mem.eql(u8, game.channel_key, channel_key)) return game;
         }
         return null;
-    }
-
-    pub fn pause(game: *Game) void {
-        game.paused = true;
     }
 
     pub const JoinResult = enum { joined, closed, full, invalid_id };
@@ -213,8 +208,10 @@ pub const Store = struct {
         if (player.departed) return .unknown_player;
         for (game.actions.items) |*action| {
             if (std.mem.eql(u8, action.player_id, player_id)) {
-                self.allocator.free(action.text);
-                action.text = try self.allocator.dupe(u8, text);
+                const owned = try self.allocator.dupe(u8, text);
+                const previous = action.text;
+                action.text = owned;
+                self.allocator.free(previous);
                 return .accepted;
             }
         }
@@ -233,8 +230,17 @@ pub const Store = struct {
         return active > 0 and game.actions.items.len >= active;
     }
 
-    pub fn timeoutDue(game: *const Game, clock: clock_mod.Clock) bool {
+    pub fn roundDue(game: *const Game, clock: clock_mod.Clock) bool {
+        if (game.paused) return false;
+        if (game.committed and (game.phase == .resolution or game.phase == .narration)) return true;
         return game.phase == .action_collection and !game.committed and clock.nowMs() >= game.deadline_ms;
+    }
+
+    pub fn dueOnChannel(self: *Store, channel_key: []const u8, active_game_id: ?[]const u8, clock: clock_mod.Clock) ?*Game {
+        if (self.getByChannel(channel_key, active_game_id)) |game| {
+            if (roundDue(game, clock)) return game;
+        }
+        return null;
     }
 
     pub fn resolve(self: *Store, game: *Game, clock: clock_mod.Clock) !void {
@@ -251,6 +257,7 @@ pub const Store = struct {
         const saved_last_roll = game.rules.last_roll;
         const saved_actor_len = game.rules.actor_len;
         const saved_actors = game.rules.actors;
+        const saved_closed = game.rules.collection_closed;
         self.commitResolvedRound(game, clock) catch |err| {
             game.phase = saved_phase;
             game.committed = saved_committed;
@@ -277,6 +284,7 @@ pub const Store = struct {
                 game.rules.last_tool_payload = saved_tool_payload;
                 game.rules.last_roll_expr = saved_roll_expr;
             }
+            game.rules.collection_closed = saved_closed;
             game.rules.catalog.characters = game.rule_defs[0..game.rule_def_len];
             return err;
         };
@@ -307,24 +315,6 @@ pub const Store = struct {
         game.phase = .narration;
     }
 
-    pub fn interpret(self: *Store, game: *Game, model: ports.Model) Allocator.Error!void {
-        if (game.model_calls >= 1) return;
-        game.model_calls += 1;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        for (game.actions.items) |action| {
-            try buf.appendSlice(self.allocator, action.player_id);
-            try buf.append(self.allocator, ':');
-            try buf.appendSlice(self.allocator, action.text);
-            try buf.append(self.allocator, '\n');
-        }
-        const interpreted = model.complete(self.allocator, .{
-            .system_text = "Return typed action proposals only.",
-            .messages = &.{.{ .role = .user, .content = buf.items }},
-        }) catch return;
-        self.allocator.free(interpreted);
-    }
-
     pub fn narrate(self: *Store, game: *Game, engines: ports.Engines, model: ports.Model) Allocator.Error![]u8 {
         if (game.recorded_narration.len > 0) {
             return self.allocator.dupe(u8, game.recorded_narration);
@@ -338,8 +328,10 @@ pub const Store = struct {
             if (narrated) |text| {
                 defer self.allocator.free(text);
                 if (text.len > 0) {
-                    self.allocator.free(game.recorded_narration);
-                    game.recorded_narration = try self.allocator.dupe(u8, text);
+                    const owned = try self.allocator.dupe(u8, text);
+                    const previous = game.recorded_narration;
+                    game.recorded_narration = owned;
+                    self.allocator.free(previous);
                     return self.allocator.dupe(u8, text);
                 }
             }
@@ -351,10 +343,14 @@ pub const Store = struct {
             .last_roll = game.last_resolution,
         });
         defer result.deinit(self.allocator);
-        self.allocator.free(game.scene_id);
-        game.scene_id = try self.allocator.dupe(u8, result.scene_id);
-        self.allocator.free(game.recorded_narration);
-        game.recorded_narration = try self.allocator.dupe(u8, result.reply);
+        const scene = try self.allocator.dupe(u8, result.scene_id);
+        const previous_scene = game.scene_id;
+        game.scene_id = scene;
+        self.allocator.free(previous_scene);
+        const narration = try self.allocator.dupe(u8, result.reply);
+        const previous_narration = game.recorded_narration;
+        game.recorded_narration = narration;
+        self.allocator.free(previous_narration);
         return self.allocator.dupe(u8, result.reply);
     }
 
@@ -367,35 +363,35 @@ pub const Store = struct {
         clearActions(self.allocator, game);
     }
 
-    pub fn forkFrom(self: *Store, original: *Game, host_id: []const u8) !*Game {
+    pub fn forkFrom(self: *Store, original: *Game, host_id: []const u8, clock: clock_mod.Clock) !*Game {
         if (original.committed or original.phase == .resolution or original.phase == .narration) {
             return error.PendingRound;
         }
-        original.paused = true;
         const forked = try self.start(original.channel_key, original.scenario_id, host_id, original.scene_id);
         forked.phase = original.phase;
+        if (forked.phase == .action_collection) {
+            forked.round_id = if (original.round_id == 0) 1 else original.round_id;
+            forked.deadline_ms = clock.nowMs() + self.action_timeout_ms;
+        }
+        original.paused = true;
         return forked;
     }
 
-    pub fn depart(self: *Store, game: *Game, player_id: []const u8) void {
+    pub fn depart(self: *Store, game: *Game, player_id: []const u8) Allocator.Error!void {
         if (findPlayer(game, player_id)) |player| player.departed = true;
-        if (std.mem.eql(u8, game.host_id, player_id)) self.transferHostToNext(game);
+        if (std.mem.eql(u8, game.host_id, player_id)) try self.transferHostToNext(game);
         if (activeCount(game) == 0) game.phase = .ending;
     }
 
-    pub fn transferHost(self: *Store, game: *Game, actor_id: []const u8, next_host: []const u8) bool {
+    pub fn transferHost(self: *Store, game: *Game, actor_id: []const u8, next_host: []const u8) Allocator.Error!bool {
         if (!std.mem.eql(u8, game.host_id, actor_id)) return false;
         const player = findPlayer(game, next_host) orelse return false;
         if (player.departed) return false;
-        const owned = self.allocator.dupe(u8, next_host) catch return false;
-        self.allocator.free(game.host_id);
+        const owned = try self.allocator.dupe(u8, next_host);
+        const previous = game.host_id;
         game.host_id = owned;
+        self.allocator.free(previous);
         return true;
-    }
-
-    pub fn rememberMessage(self: *Store, game: *Game, message_id: []const u8) Allocator.Error!void {
-        self.allocator.free(game.last_message_id);
-        game.last_message_id = try self.allocator.dupe(u8, message_id);
     }
 
     pub fn encode(self: *Store, allocator: Allocator) Allocator.Error![]u8 {
@@ -421,8 +417,7 @@ pub const Store = struct {
                 game.round_id,
             });
             try appendField(allocator, &out, game.last_resolution);
-            try appendField(allocator, &out, game.recorded_narration);
-            try appendEscaped(allocator, &out, game.last_message_id);
+            try appendEscaped(allocator, &out, game.recorded_narration);
             try out.append(allocator, '\n');
             try encodeRules(allocator, &out, "R ", game.key, &game.rules);
             for (game.players.items) |player| {
@@ -512,8 +507,6 @@ pub const Store = struct {
         errdefer self.allocator.free(resolution);
         const narration = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(narration);
-        const last_message = try unescape(self.allocator, try requireField(&fields));
-        errdefer self.allocator.free(last_message);
         try requireEnd(&fields);
         var parts = std.mem.splitScalar(u8, meta, ' ');
         const phase = std.meta.stringToEnum(Phase, try requireField(&parts)) orelse return error.CorruptGameSnapshot;
@@ -542,7 +535,6 @@ pub const Store = struct {
             .recorded_roll = roll,
             .model_calls = model_calls,
             .round_id = round_id,
-            .last_message_id = last_message,
             .rules = @import("decide.zig").initRules(self.allocator, self.seed +% self.next_game),
         };
         errdefer game.rules.deinit();
@@ -619,12 +611,13 @@ pub const Store = struct {
         try @import("decide.zig").restoreRules(&game.rules, phase, rng_state, tool_name, tool_payload, roll_expr, roll_total, game.players.items);
     }
 
-    fn transferHostToNext(self: *Store, game: *Game) void {
+    fn transferHostToNext(self: *Store, game: *Game) Allocator.Error!void {
         for (game.players.items) |player| {
             if (!player.departed) {
-                const owned = self.allocator.dupe(u8, player.id) catch return;
-                self.allocator.free(game.host_id);
+                const owned = try self.allocator.dupe(u8, player.id);
+                const previous = game.host_id;
                 game.host_id = owned;
+                self.allocator.free(previous);
                 return;
             }
         }
@@ -774,9 +767,9 @@ test "host transfer and departure" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     try std.testing.expect((try store.join(game, "p2")) == .joined);
-    try std.testing.expect(store.transferHost(game, "host", "p2"));
+    try std.testing.expect(try store.transferHost(game, "host", "p2"));
     try std.testing.expectEqualStrings("p2", game.host_id);
-    store.depart(game, "p2");
+    try store.depart(game, "p2");
     try std.testing.expectEqualStrings("host", game.host_id);
 }
 
@@ -937,9 +930,9 @@ test "recorded narration replay keeps the committed narration without rerolling"
     try restored.load(encoded);
     const loaded = restored.get(game.key).?;
     try std.testing.expectEqual(committed_deadline, loaded.deadline_ms);
-    try std.testing.expect(!Store.timeoutDue(loaded, clock.clock()));
+    try std.testing.expect(!Store.roundDue(loaded, clock.clock()));
     clock.advance(committed_deadline - clock.clock().nowMs());
-    try std.testing.expect(Store.timeoutDue(loaded, clock.clock()));
+    try std.testing.expect(Store.roundDue(loaded, clock.clock()));
 }
 
 test "timeout-ended round still opens a future collection window" {
@@ -949,7 +942,7 @@ test "timeout-ended round still opens a future collection window" {
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
     clock.advance(60_000);
-    try std.testing.expect(Store.timeoutDue(game, clock.clock()));
+    try std.testing.expect(Store.roundDue(game, clock.clock()));
     var live: @import("engine.zig").Live = .{};
     try store.resolve(game, clock.clock());
     var model = NarrateModel{ .reply = "" };
@@ -1073,4 +1066,13 @@ test "malformed game snapshot input is rejected" {
     defer restored.deinit();
     try restored.load(encoded);
     try std.testing.expectEqual(@as(i64, 60_000), restored.get(game.key).?.deadline_ms);
+}
+
+test "getByChannel ignores an active game from another channel" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const local = try store.start("group:g-local", "lantern-watch", "host", "gate");
+    const foreign = try store.start("group:g-other", "lantern-watch", "host", "gate");
+    const found = store.getByChannel("group:g-local", foreign.key).?;
+    try std.testing.expectEqualStrings(local.key, found.key);
 }

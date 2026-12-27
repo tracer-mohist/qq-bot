@@ -189,7 +189,6 @@ const Harness = struct {
     sessions: qq_bot.session.SessionStore,
     games: qq_bot.aggregate.Store,
     clock: qq_bot.clock.ManualClock = .{},
-    timers: qq_bot.timers.Scheduler,
     pending: std.StringHashMap(qq_bot.router.PendingNav),
     content_mock: qq_bot.router.MockContent = .{},
     model_mock: qq_bot.router.MockModel = .{},
@@ -203,7 +202,6 @@ const Harness = struct {
             .allocator = std.testing.allocator,
             .sessions = qq_bot.session.SessionStore.init(std.testing.allocator, 8),
             .games = qq_bot.aggregate.Store.init(std.testing.allocator, 1, 60_000, 80),
-            .timers = qq_bot.timers.Scheduler.init(std.testing.allocator),
             .pending = std.StringHashMap(qq_bot.router.PendingNav).init(std.testing.allocator),
             .deliberation = qq_bot.deliberation.Store.init(std.testing.allocator),
         };
@@ -216,7 +214,6 @@ const Harness = struct {
             .sessions = &self.sessions,
             .games = &self.games,
             .clock = self.clock.clock(),
-            .timers = &self.timers,
             .pending = &self.pending,
             .deliberation = &self.deliberation,
             .model_calls = &self.model_calls,
@@ -231,7 +228,6 @@ const Harness = struct {
             self.allocator.free(entry.value_ptr.target);
         }
         self.pending.deinit();
-        self.timers.deinit();
         self.games.deinit();
         self.sessions.deinit();
         self.deliberation.deinit();

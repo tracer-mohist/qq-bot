@@ -20,7 +20,6 @@ pub const Snapshot = struct {
     log_seq: u64 = 0,
     channels: []const u8 = "",
     history: []const u8 = "",
-    timers: []const u8 = "",
     intents: []const u8 = "",
     deliberation: []const u8 = "",
     tools: []const u8 = "",
@@ -134,7 +133,6 @@ pub fn encodeSnapshot(allocator: Allocator, snapshot: Snapshot) Allocator.Error!
     try appendSection(allocator, &out, "outbox", snapshot.outbox);
     try appendSection(allocator, &out, "channels", snapshot.channels);
     try appendSection(allocator, &out, "history", snapshot.history);
-    try appendSection(allocator, &out, "timers", snapshot.timers);
     try appendSection(allocator, &out, "intents", snapshot.intents);
     try appendSection(allocator, &out, "deliberation", snapshot.deliberation);
     try appendSection(allocator, &out, "tools", snapshot.tools);
@@ -156,7 +154,9 @@ pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     snapshot.outbox = try parseSection(bytes, &offset, "outbox");
     snapshot.channels = try parseSection(bytes, &offset, "channels");
     snapshot.history = try parseSection(bytes, &offset, "history");
-    snapshot.timers = try parseSection(bytes, &offset, "timers");
+    if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[timers ")) {
+        _ = try parseSection(bytes, &offset, "timers");
+    }
     snapshot.intents = try parseSection(bytes, &offset, "intents");
     if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[deliberation ")) {
         snapshot.deliberation = try parseSection(bytes, &offset, "deliberation");

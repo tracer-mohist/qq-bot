@@ -13,12 +13,10 @@ const scenario_pack = @import("scenario_pack");
 
 pub const Intent = union(enum) {
     roll: []const u8,
-    submit_action: struct { player_id: []const u8, text: []const u8 },
 };
 
 pub const Event = union(enum) {
     rolled: struct { expr: []const u8, value: u32 },
-    action_accepted: void,
     rejected: []const u8,
 };
 
@@ -80,18 +78,9 @@ pub fn decide(
     game: ?*aggregate.Game,
     intent: Intent,
     clock: clock_mod.Clock,
-    action_char_limit: u32,
 ) !Decision {
     return switch (intent) {
         .roll => |expr| try commitRoll(store, game, expr, clock),
-        .submit_action => |action| blk: {
-            const current = game orelse break :blk .{ .event = .{ .rejected = "no game" } };
-            if (current.paused or current.phase != .action_collection or current.committed) {
-                break :blk .{ .event = .{ .rejected = "not collecting" } };
-            }
-            if (action.text.len > action_char_limit) break :blk .{ .event = .{ .rejected = "too long" } };
-            break :blk .{ .event = .{ .action_accepted = {} } };
-        },
     };
 }
 
@@ -105,7 +94,6 @@ pub fn apply(game: ?*aggregate.Game, event: Event) void {
             if (!std.mem.eql(u8, current.rules.last_roll_expr, rolled.expr)) return;
             current.recorded_roll = committed;
         },
-        .action_accepted => {},
         .rejected => {},
     }
 }
@@ -439,14 +427,14 @@ test "decide records dice and rejects trailing garbage" {
     var store = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80);
     defer store.deinit();
     var clock = clock_mod.ManualClock{};
-    const ok = try decide(&store, null, .{ .roll = "1d20" }, clock.clock(), 80);
+    const ok = try decide(&store, null, .{ .roll = "1d20" }, clock.clock());
     try std.testing.expect(ok.event == .rolled);
     try std.testing.expectEqualStrings("1d20", store.table_rules.last_roll_expr);
     try std.testing.expect(store.table_rules.last_roll != null);
     const before_phase = store.table_rules.phase;
     const before_rng = store.table_rules.rngState();
     const before_total = store.table_rules.last_roll.?.total;
-    const bad = try decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock(), 80);
+    const bad = try decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock());
     try std.testing.expect(bad.event == .rejected);
     try std.testing.expect(store.table_rules.phase == before_phase);
     try std.testing.expectEqual(before_rng.s, store.table_rules.rngState().s);

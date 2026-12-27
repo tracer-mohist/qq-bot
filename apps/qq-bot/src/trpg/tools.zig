@@ -76,17 +76,18 @@ pub const Store = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    pub fn load(self: *Store, bytes: []const u8) Allocator.Error!void {
+    pub fn load(self: *Store, bytes: []const u8) (Allocator.Error || error{CorruptToolSnapshot})!void {
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
-            if (line.len < 2) continue;
+            if (line.len == 0) continue;
+            if (line.len < 2) return error.CorruptToolSnapshot;
             if (std.mem.startsWith(u8, line, "L ")) {
                 const rest = line[2..];
-                const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse continue;
+                const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse return error.CorruptToolSnapshot;
                 try self.recordLookup(rest[0..tab], rest[tab + 1 ..]);
             } else if (std.mem.startsWith(u8, line, "I ")) {
                 try self.recordIntent(line[2..]);
-            }
+            } else return error.CorruptToolSnapshot;
         }
     }
 };
@@ -104,7 +105,7 @@ pub fn validateCatalog() bool {
     return true;
 }
 
-pub fn lookup(store: *Store, path: []const u8, scenario_text: []const u8) Allocator.Error![]const u8 {
+pub fn lookup(store: *Store, path: []const u8, scenario_text: []const u8) ![]const u8 {
     if (store.recordedLookup(path)) |recorded| return recorded;
     const result = try lookupLive(store.allocator, path, scenario_text);
     defer store.allocator.free(result);
@@ -112,7 +113,7 @@ pub fn lookup(store: *Store, path: []const u8, scenario_text: []const u8) Alloca
     return store.recordedLookup(path).?;
 }
 
-fn lookupLive(allocator: Allocator, path: []const u8, scenario_text: []const u8) Allocator.Error![]u8 {
+fn lookupLive(allocator: Allocator, path: []const u8, scenario_text: []const u8) ![]u8 {
     const scenario_id = engine.canonicalScenario(scenario_text);
     const scenario = scenario_pack.scenarioByName(scenario_id);
     if (std.mem.eql(u8, path, "world/lore")) {
@@ -141,14 +142,10 @@ fn lookupLive(allocator: Allocator, path: []const u8, scenario_text: []const u8)
     }
     if (narrative_engine.tool_tree.parseName(path)) |tool_id| {
         if (scenario) |pack| {
-            var session = engine.openSession(allocator, pack, pack.start_scene) catch {
-                return allocator.dupe(u8, path);
-            };
+            var session = try engine.openSession(allocator, pack, pack.start_scene);
             defer session.deinit();
             const args = toolArgs(tool_id, pack);
-            const looked = narrative_engine.tool_tree.lookup(&session, args) catch {
-                return allocator.dupe(u8, path);
-            };
+            const looked = try narrative_engine.tool_tree.lookup(&session, args);
             return allocator.dupe(u8, looked.text);
         }
     }
@@ -182,16 +179,7 @@ pub fn proposeDice(
     clock: clock_mod.Clock,
 ) !decide_mod.Decision {
     try store.recordIntent(expr);
-    if (game) |current| {
-        if (scenario_pack.scenarioByName(engine.canonicalScenario(current.scenario_id))) |pack| {
-            var session = engine.openSession(store.allocator, pack, current.scene_id) catch {
-                return try decide_mod.decide(games, game, .{ .roll = expr }, clock, 80);
-            };
-            defer session.deinit();
-            _ = narrative_engine.tool_tree.lookup(&session, .{ .rules = .{ .dice = .{ .expr = expr } } }) catch {};
-        }
-    }
-    return try decide_mod.decide(games, game, .{ .roll = expr }, clock, 80);
+    return try decide_mod.decide(games, game, .{ .roll = expr }, clock);
 }
 
 test "tool tree respects the seven-child cap" {

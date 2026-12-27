@@ -17,7 +17,6 @@ const dedup_mod = @import("runtime/dedup.zig");
 const outbox_mod = @import("runtime/outbox.zig");
 const persist = @import("runtime/persist.zig");
 const clock_mod = @import("runtime/clock.zig");
-const timers_mod = @import("runtime/timers.zig");
 const actor_mod = @import("runtime/actor.zig");
 const log_mod = @import("runtime/log.zig");
 const deliberation_mod = @import("runtime/thinking.zig");
@@ -34,6 +33,7 @@ pub const CrashPoint = enum {
 pub const MockQq = struct {
     allocator: Allocator,
     sends: std.ArrayList(Send) = .empty,
+    received: std.StringHashMap(void),
 
     pub const Send = struct {
         message_id: []u8,
@@ -42,7 +42,10 @@ pub const MockQq = struct {
     };
 
     pub fn init(allocator: Allocator) MockQq {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .received = std.StringHashMap(void).init(allocator),
+        };
     }
 
     pub fn deinit(self: *MockQq) void {
@@ -51,7 +54,17 @@ pub const MockQq = struct {
             self.allocator.free(send.content);
         }
         self.sends.deinit(self.allocator);
+        var it = self.received.iterator();
+        while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
+        self.received.deinit();
         self.* = undefined;
+    }
+
+    pub fn noteReceived(self: *MockQq, message_id: []const u8) Allocator.Error!void {
+        if (self.received.contains(message_id)) return;
+        const owned = try self.allocator.dupe(u8, message_id);
+        errdefer self.allocator.free(owned);
+        try self.received.put(owned, {});
     }
 
     pub fn qq(self: *MockQq) ports.Qq {
@@ -60,6 +73,7 @@ pub const MockQq = struct {
 
     fn reply(ptr: *anyopaque, target: ports.ReplyTarget, content: []const u8, msg_seq: i32) ports.QqError!void {
         const self: *MockQq = @ptrCast(@alignCast(ptr));
+        if (!self.received.contains(target.message_id)) return error.InvalidPayload;
         try self.sends.append(self.allocator, .{
             .message_id = try self.allocator.dupe(u8, target.message_id),
             .content = try self.allocator.dupe(u8, content),
@@ -88,7 +102,6 @@ pub const App = struct {
     dedup: dedup_mod.Store,
     outbox: outbox_mod.Outbox,
     clock: clock_mod.RealClock,
-    timers: timers_mod.Scheduler,
     mailbox: actor_mod.Mailbox,
     pending: std.StringHashMap(router.PendingNav),
     event_log: log_mod.Log,
@@ -154,7 +167,6 @@ pub const App = struct {
             .dedup = dedup_mod.Store.init(allocator),
             .outbox = outbox_mod.Outbox.init(allocator, runtime.outbox_max_chars, runtime.outbox_min_interval_ms),
             .clock = .{ .io = io },
-            .timers = timers_mod.Scheduler.init(allocator),
             .mailbox = actor_mod.Mailbox.init(allocator),
             .pending = std.StringHashMap(router.PendingNav).init(allocator),
             .event_log = try log_mod.Log.open(allocator, io, runtime.data_dir, runtime.log_segment_records),
@@ -171,7 +183,6 @@ pub const App = struct {
         self.games.deinit();
         self.dedup.deinit();
         self.outbox.deinit();
-        self.timers.deinit();
         self.mailbox.deinit();
         self.pending.deinit();
         self.event_log.deinit();
@@ -207,7 +218,6 @@ pub const App = struct {
             .sessions = &self.sessions,
             .games = &self.games,
             .clock = self.clock.clock(),
-            .timers = &self.timers,
             .pending = &self.pending,
             .log_message_bodies = self.runtime.log_message_bodies,
             .persist_delete = self.runtime.persist_delete,
@@ -215,7 +225,7 @@ pub const App = struct {
             .event_log = &self.event_log,
             .model_calls = &self.model_calls,
             .tools = &self.tools,
-            .crash_point = if (self.crash_point == .after_resolve) .after_resolve else .none,
+            .crash_after_resolve = self.crash_point == .after_resolve,
         };
     }
 
@@ -286,6 +296,7 @@ pub const App = struct {
 
     pub fn handleAndReply(self: *App, message: ports.InboundMessage) !void {
         self.ensureBound();
+        if (self.offline) try self.mock_qq.noteReceived(message.message_id);
         var seq_buf: [32]u8 = undefined;
         const keys = dedupKeys(message, &seq_buf);
         if (self.dedup.lookup(&keys)) |outcome| {
@@ -301,7 +312,13 @@ pub const App = struct {
         try self.recordIntent("model", message.message_id);
         try self.persistNow();
         if (self.crash_point == .after_intent) return error.SimulatedCrash;
-        self.ctx.crash_point = if (self.crash_point == .after_resolve) .after_resolve else .none;
+        self.ctx.crash_after_resolve = self.crash_point == .after_resolve;
+        self.settleDue(message) catch {
+            const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
+            defer self.allocator.free(fallback);
+            try self.commitAndSend(message, keys, fallback);
+            return;
+        };
         const reply = router.handle(&self.ctx, message) catch {
             const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
             defer self.allocator.free(fallback);
@@ -310,7 +327,6 @@ pub const App = struct {
         };
         defer self.allocator.free(reply);
         try self.commitAndSend(message, keys, reply);
-        try self.drainTimers();
         if (message.sequence) |seq| self.committed_seq = seq;
         if (self.gateway) |gateway| {
             if (gateway.session_id) |sid| {
@@ -351,33 +367,21 @@ pub const App = struct {
         try self.persistNow();
     }
 
-    fn resumePendingRounds(self: *App) !void {
-        var it = self.games.games.iterator();
-        while (it.next()) |entry| {
-            const game = entry.value_ptr.*;
-            if (game.paused) continue;
-            if (!(game.committed and (game.phase == .resolution or game.phase == .narration))) continue;
-            const session = try self.sessions.open(game.channel_key);
-            const reply = try router.finishGameTimeout(&self.ctx, session, game) orelse continue;
-            defer self.allocator.free(reply);
-            const target = targetFromChannel(game.channel_key, session);
-            try self.outbox.enqueue(target, reply);
-            try self.persistNow();
-            try self.drainOutbox();
-        }
-    }
-
-    fn drainTimers(self: *App) !void {
-        while (self.timers.due(self.clock.clock().nowMs())) |timer| {
-            const game = self.games.get(timer.host_key) orelse continue;
-            const session = try self.sessions.open(game.channel_key);
-            const reply = try router.finishGameTimeout(&self.ctx, session, game) orelse continue;
-            defer self.allocator.free(reply);
-            const target = targetFromChannel(game.channel_key, session);
-            try self.outbox.enqueue(target, reply);
-            try self.persistNow();
-            try self.drainOutbox();
-        }
+    fn settleDue(self: *App, message: ports.InboundMessage) !void {
+        const key = try session_mod.SessionStore.conversationKey(self.allocator, message);
+        defer self.allocator.free(key);
+        const session = try self.sessions.open(key);
+        const game = self.games.dueOnChannel(key, session.active_game_id, self.clock.clock()) orelse return;
+        const reply = try router.finishGameTimeout(&self.ctx, session, game) orelse return;
+        defer self.allocator.free(reply);
+        try self.outbox.enqueue(.{
+            .kind = message.kind,
+            .user_openid = message.user_openid,
+            .group_openid = message.group_openid,
+            .message_id = message.message_id,
+        }, reply);
+        try self.persistNow();
+        try self.drainOutbox();
     }
 
     fn drainOutbox(self: *App) !void {
@@ -423,8 +427,6 @@ pub const App = struct {
         defer self.allocator.free(games);
         const outbox = try self.outbox.encode(self.allocator);
         defer self.allocator.free(outbox);
-        const timers = try self.timers.encode(self.allocator);
-        defer self.allocator.free(timers);
         const intents = try encodeIntents(self.allocator, self.intents.items);
         defer self.allocator.free(intents);
         const deliberation = try self.deliberation.encode(self.allocator);
@@ -442,7 +444,6 @@ pub const App = struct {
             .log_seq = if (self.event_log.next_seq == 0) 0 else self.event_log.next_seq - 1,
             .channels = channels,
             .history = history,
-            .timers = timers,
             .intents = intents,
             .deliberation = deliberation,
             .tools = tools,
@@ -471,7 +472,6 @@ pub const App = struct {
             if (loaded.snapshot.games.len > 0) try self.games.load(loaded.snapshot.games);
             if (loaded.snapshot.dedup.len > 0) try self.dedup.load(loaded.snapshot.dedup);
             if (loaded.snapshot.outbox.len > 0) try self.outbox.load(loaded.snapshot.outbox);
-            if (loaded.snapshot.timers.len > 0) try self.timers.load(loaded.snapshot.timers);
             if (loaded.snapshot.intents.len > 0) try loadIntents(self, loaded.snapshot.intents);
             if (loaded.snapshot.deliberation.len > 0) try self.deliberation.load(loaded.snapshot.deliberation);
             if (loaded.snapshot.tools.len > 0) try self.tools.load(loaded.snapshot.tools);
@@ -483,8 +483,9 @@ pub const App = struct {
         }
         var replay = Replay{ .app = self };
         try self.event_log.replayAfter(self.allocator, snapshot_seq, &replay);
-        try self.resumePendingRounds();
-        try self.drainTimers();
+        if (self.offline) {
+            for (self.outbox.items.items) |item| try self.mock_qq.noteReceived(item.target.message_id);
+        }
         try self.drainOutbox();
     }
 };
@@ -561,24 +562,6 @@ fn encodeIntents(allocator: Allocator, intents: []const []u8) Allocator.Error![]
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
-}
-
-fn targetFromChannel(channel_key: []const u8, session: *session_mod.Session) ports.ReplyTarget {
-    const message_id = if (session.active_game_id) |_| "timeout" else "timeout";
-    _ = message_id;
-    if (std.mem.startsWith(u8, channel_key, "group:")) {
-        return .{
-            .kind = .group,
-            .group_openid = channel_key["group:".len..],
-            .message_id = "timeout",
-        };
-    }
-    const user = if (std.mem.startsWith(u8, channel_key, "c2c:")) channel_key["c2c:".len..] else channel_key;
-    return .{
-        .kind = .c2c,
-        .user_openid = user,
-        .message_id = "timeout",
-    };
 }
 
 fn logErr(io: Io, message: []const u8) void {
@@ -838,7 +821,7 @@ test "restart keeps the committed collection deadline" {
     try std.testing.expect(loaded.phase == .action_collection);
 }
 
-test "restart times out a collection window that expired during downtime" {
+test "expired window waits for the next inbound message" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -849,6 +832,7 @@ test "restart times out a collection window that expired during downtime" {
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
         defer app.deinit();
+        app.mock_model.reply = "The lantern answers.";
         try app.handleAndReply(groupAppMsg("m-ex-start", "g-ex", "host", "/trpg start lantern"));
         try app.handleAndReply(groupAppMsg("m-ex-begin", "g-ex", "host", "/trpg begin"));
         try app.handleAndReply(groupAppMsg("m-ex-act", "g-ex", "host", "look around"));
@@ -858,10 +842,20 @@ test "restart times out a collection window that expired during downtime" {
     try Io.sleep(io, .fromMilliseconds(80), .awake);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
+    app.mock_model.reply = "The lantern answers.";
     const loaded = app.games.getByChannel("group:g-ex", null).?;
     try std.testing.expect(loaded.phase == .action_collection);
-    try std.testing.expect(loaded.deadline_ms > app.clock.clock().nowMs());
-    try std.testing.expect(app.mock_qq.sends.items.len >= 1);
+    try std.testing.expect(app.mock_qq.sends.items.len == 0);
+    try std.testing.expect(aggregate.Store.roundDue(loaded, app.clock.clock()));
+    try app.handleAndReply(groupAppMsg("m-ex-help", "g-ex", "host", "/help"));
+    try std.testing.expect(app.mock_qq.sends.items.len >= 2);
+    try std.testing.expectEqualStrings("m-ex-help", app.mock_qq.sends.items[0].message_id);
+    try std.testing.expectEqualStrings("m-ex-help", app.mock_qq.sends.items[1].message_id);
+    try std.testing.expect(app.mock_qq.sends.items[0].msg_seq != app.mock_qq.sends.items[1].msg_seq);
+    try std.testing.expect(std.mem.indexOf(u8, app.mock_qq.sends.items[0].content, "lantern") != null);
+    const after = app.games.getByChannel("group:g-ex", null).?;
+    try std.testing.expect(after.phase == .action_collection);
+    try std.testing.expect(after.deadline_ms > app.clock.clock().nowMs());
 }
 
 test "restart resumes a committed round that was not narrated" {
@@ -888,10 +882,19 @@ test "restart resumes a committed round that was not narrated" {
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
+    app.mock_model.reply = "The lantern answers.";
     const loaded = app.games.getByChannel("group:g-rs", null).?;
     try std.testing.expectEqual(recorded_roll, loaded.recorded_roll);
-    try std.testing.expect(loaded.phase == .action_collection);
-    try std.testing.expect(loaded.deadline_ms > app.clock.clock().nowMs());
+    try std.testing.expect(loaded.phase == .narration);
+    try std.testing.expect(app.mock_qq.sends.items.len == 0);
+    try app.handleAndReply(groupAppMsg("m-rs-help", "g-rs", "host", "/help"));
+    try std.testing.expect(app.mock_qq.sends.items.len >= 2);
+    try std.testing.expectEqualStrings("m-rs-help", app.mock_qq.sends.items[0].message_id);
+    try std.testing.expectEqualStrings("The lantern answers.", app.mock_qq.sends.items[0].content);
+    try std.testing.expect(app.mock_qq.sends.items[0].msg_seq != app.mock_qq.sends.items[1].msg_seq);
+    const resumed = app.games.getByChannel("group:g-rs", null).?;
+    try std.testing.expect(resumed.phase == .action_collection);
+    try std.testing.expect(resumed.deadline_ms > app.clock.clock().nowMs());
 }
 
 test "restart skips a paused pending round" {
@@ -927,44 +930,29 @@ test "restart skips a paused pending round" {
     try std.testing.expect(loaded.phase == .narration);
 }
 
-test "restart resumes an inactive pending round on that game" {
+test "start pauses the previous game on that channel" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     const runtime = testRuntime(dir_path);
-    var pending_key: [16]u8 = undefined;
-    var pending_key_len: usize = 0;
-    var recorded_roll: u32 = 0;
-    {
-        var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
-        app.mock_model.reply = "The lantern answers.";
-        try app.handleAndReply(groupAppMsg("m-ip-start", "g-ip", "host", "/trpg start lantern"));
-        try app.handleAndReply(groupAppMsg("m-ip-begin", "g-ip", "host", "/trpg begin"));
-        app.crash_point = .after_resolve;
-        try app.handleAndReply(groupAppMsg("m-ip-act", "g-ip", "host", "look around"));
-        const pending = app.games.getByChannel("group:g-ip", null).?;
-        try std.testing.expect(pending.committed);
-        recorded_roll = pending.recorded_roll;
-        @memcpy(pending_key[0..pending.key.len], pending.key);
-        pending_key_len = pending.key.len;
-        app.crash_point = .none;
-        try app.handleAndReply(groupAppMsg("m-ip-start-b", "g-ip", "host", "/trpg start lantern"));
-        const active = app.games.getByChannel("group:g-ip", null).?;
-        try std.testing.expect(!std.mem.eql(u8, active.key, pending.key));
-        try std.testing.expect(pending.phase == .narration);
-        try app.persistNow();
-    }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
-    const resumed = app.games.get(pending_key[0..pending_key_len]).?;
-    try std.testing.expectEqual(recorded_roll, resumed.recorded_roll);
-    try std.testing.expect(resumed.phase == .action_collection);
-    try std.testing.expect(resumed.deadline_ms > app.clock.clock().nowMs());
-    const lobby = app.games.getByChannel("group:g-ip", null).?;
-    try std.testing.expect(lobby.phase == .lobby);
+    try app.handleAndReply(groupAppMsg("m-sp-start", "g-sp", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-sp-begin", "g-sp", "host", "/trpg begin"));
+    const first = app.games.getByChannel("group:g-sp", null).?;
+    var first_key: [16]u8 = undefined;
+    @memcpy(first_key[0..first.key.len], first.key);
+    const first_key_len = first.key.len;
+    try std.testing.expect(first.phase == .action_collection);
+    try app.handleAndReply(groupAppMsg("m-sp-start-b", "g-sp", "host", "/trpg start lantern"));
+    const paused = app.games.get(first_key[0..first_key_len]).?;
+    try std.testing.expect(paused.paused);
+    const active = app.games.getByChannel("group:g-sp", null).?;
+    try std.testing.expect(!std.mem.eql(u8, active.key, paused.key));
+    try std.testing.expect(active.phase == .lobby);
+    try std.testing.expect(!active.paused);
 }
 
 test "roll on the app path keeps invalid dice distinct from roster errors" {
@@ -990,64 +978,7 @@ test "roll on the app path keeps invalid dice distinct from roster errors" {
     app.allocator.free(bad.id);
 }
 
-fn liveTimerCount(app: *App, game_key: []const u8) usize {
-    var count: usize = 0;
-    for (app.timers.timers.items) |timer| {
-        if (!timer.fired and std.mem.eql(u8, timer.host_key, game_key)) count += 1;
-    }
-    return count;
-}
-
-test "second begun game keeps its own collection timer" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    defer std.testing.allocator.free(dir_path);
-    const runtime = testRuntime(dir_path);
-    var pending_key: [16]u8 = undefined;
-    var pending_key_len: usize = 0;
-    var second_key: [16]u8 = undefined;
-    var second_key_len: usize = 0;
-    {
-        var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
-        app.mock_model.reply = "The lantern answers.";
-        try app.handleAndReply(groupAppMsg("m-col-start", "g-col", "host", "/trpg start lantern"));
-        try app.handleAndReply(groupAppMsg("m-col-begin", "g-col", "host", "/trpg begin"));
-        app.crash_point = .after_resolve;
-        try app.handleAndReply(groupAppMsg("m-col-act", "g-col", "host", "look around"));
-        const pending = app.games.getByChannel("group:g-col", null).?;
-        try std.testing.expect(pending.committed);
-        try std.testing.expect(pending.phase == .narration);
-        try std.testing.expectEqual(@as(u32, 1), pending.round_id);
-        @memcpy(pending_key[0..pending.key.len], pending.key);
-        pending_key_len = pending.key.len;
-        app.crash_point = .none;
-        try app.handleAndReply(groupAppMsg("m-col-start-b", "g-col", "host", "/trpg start lantern"));
-        try app.handleAndReply(groupAppMsg("m-col-begin-b", "g-col", "host", "/trpg begin"));
-        const second = app.games.getByChannel("group:g-col", null).?;
-        try std.testing.expect(!std.mem.eql(u8, second.key, pending.key));
-        try std.testing.expectEqual(@as(u32, 1), second.round_id);
-        try std.testing.expect(second.phase == .action_collection);
-        try std.testing.expect(pending.phase == .narration);
-        try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, pending.key));
-        try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, second.key));
-        @memcpy(second_key[0..second.key.len], second.key);
-        second_key_len = second.key.len;
-        try app.persistNow();
-    }
-    var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
-    const resumed = app.games.get(pending_key[0..pending_key_len]).?;
-    const second = app.games.get(second_key[0..second_key_len]).?;
-    try std.testing.expect(resumed.phase == .action_collection);
-    try std.testing.expect(second.phase == .action_collection);
-    try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, resumed.key));
-    try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, second.key));
-}
-
-test "paused expired collection window does not hang drainTimers" {
+test "failed timeout is retried on a later message" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1057,6 +988,64 @@ test "paused expired collection window does not hang drainTimers" {
     runtime.action_timeout_ms = 40;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
+    app.mock_model.reply = "The lantern answers.";
+    try app.handleAndReply(groupAppMsg("m-ft-start", "g-ft", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-ft-begin", "g-ft", "host", "/trpg begin"));
+    try app.handleAndReply(groupAppMsg("m-ft-act", "g-ft", "host", "look around"));
+    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    app.crash_point = .after_resolve;
+    const before = app.mock_qq.sends.items.len;
+    try app.handleAndReply(groupAppMsg("m-ft-fail", "g-ft", "host", "/help"));
+    const pending = app.games.getByChannel("group:g-ft", null).?;
+    try std.testing.expect(pending.committed);
+    try std.testing.expect(pending.phase == .narration);
+    try std.testing.expect(aggregate.Store.roundDue(pending, app.clock.clock()));
+    try std.testing.expect(app.mock_qq.sends.items.len == before + 1);
+    app.crash_point = .none;
+    try app.handleAndReply(groupAppMsg("m-ft-retry", "g-ft", "host", "/help"));
+    try std.testing.expectEqualStrings("m-ft-retry", app.mock_qq.sends.items[before + 1].message_id);
+    try std.testing.expectEqualStrings("The lantern answers.", app.mock_qq.sends.items[before + 1].content);
+    const resumed = app.games.getByChannel("group:g-ft", null).?;
+    try std.testing.expect(resumed.phase == .action_collection);
+    try std.testing.expect(!resumed.committed);
+}
+
+test "cross-channel switch is rejected" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try app.handleAndReply(groupAppMsg("m-xa-start", "g-xa", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-xb-start", "g-xb", "host", "/trpg start lantern"));
+    const other = app.games.getByChannel("group:g-xa", null).?;
+    var other_key: [16]u8 = undefined;
+    @memcpy(other_key[0..other.key.len], other.key);
+    const other_key_len = other.key.len;
+    const switch_cmd = try std.fmt.allocPrint(app.allocator, "/trpg switch {s}", .{other_key[0..other_key_len]});
+    defer app.allocator.free(switch_cmd);
+    try app.handleAndReply(groupAppMsg("m-xb-switch", "g-xb", "host", switch_cmd));
+    try app.handleAndReply(groupAppMsg("m-xb-confirm", "g-xb", "host", "/trpg confirm"));
+    try std.testing.expectEqualStrings("wrong channel", app.mock_qq.sends.items[app.mock_qq.sends.items.len - 1].content);
+    const active = app.games.getByChannel("group:g-xb", null).?;
+    try std.testing.expect(!std.mem.eql(u8, active.key, other_key[0..other_key_len]));
+    try std.testing.expect(!other.paused);
+}
+
+test "paused expired collection window stays paused until switched back" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.action_timeout_ms = 40;
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-pz-start", "g-pz", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-pz-begin", "g-pz", "host", "/trpg begin"));
     const first = app.games.getByChannel("group:g-pz", null).?;
@@ -1064,10 +1053,6 @@ test "paused expired collection window does not hang drainTimers" {
     @memcpy(first_key[0..first.key.len], first.key);
     const first_key_len = first.key.len;
     try app.handleAndReply(groupAppMsg("m-pz-start-b", "g-pz", "host", "/trpg start lantern"));
-    try app.handleAndReply(groupAppMsg("m-pz-switch-a", "g-pz", "host", "/trpg switch game-1"));
-    try app.handleAndReply(groupAppMsg("m-pz-confirm-a", "g-pz", "host", "/trpg confirm"));
-    try app.handleAndReply(groupAppMsg("m-pz-switch-b", "g-pz", "host", "/trpg switch game-2"));
-    try app.handleAndReply(groupAppMsg("m-pz-confirm-b", "g-pz", "host", "/trpg confirm"));
     const paused = app.games.get(first_key[0..first_key_len]).?;
     try std.testing.expect(paused.paused);
     try std.testing.expect(paused.phase == .action_collection);
@@ -1075,10 +1060,24 @@ test "paused expired collection window does not hang drainTimers" {
     try app.handleAndReply(groupAppMsg("m-pz-help", "g-pz", "host", "/help"));
     try std.testing.expect(paused.paused);
     try std.testing.expect(paused.phase == .action_collection);
-    try app.handleAndReply(groupAppMsg("m-pz-switch-c", "g-pz", "host", "/trpg switch game-1"));
-    try app.handleAndReply(groupAppMsg("m-pz-confirm-c", "g-pz", "host", "/trpg confirm"));
+    try app.handleAndReply(groupAppMsg("m-pz-switch", "g-pz", "host", "/trpg switch game-1"));
+    try app.handleAndReply(groupAppMsg("m-pz-confirm", "g-pz", "host", "/trpg confirm"));
     const resumed = app.games.get(first_key[0..first_key_len]).?;
     try std.testing.expect(!resumed.paused);
     try std.testing.expect(resumed.phase == .action_collection);
-    try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, resumed.key));
+    const before = app.mock_qq.sends.items.len;
+    try app.handleAndReply(groupAppMsg("m-pz-resume", "g-pz", "host", "/help"));
+    try std.testing.expect(app.mock_qq.sends.items.len >= before + 2);
+    try std.testing.expectEqualStrings("m-pz-resume", app.mock_qq.sends.items[before].message_id);
+    try std.testing.expect(resumed.deadline_ms > app.clock.clock().nowMs());
+}
+
+test "mock qq rejects a message id that was never received" {
+    var mock = MockQq.init(std.testing.allocator);
+    defer mock.deinit();
+    try std.testing.expectError(error.InvalidPayload, mock.qq().reply(.{
+        .kind = .group,
+        .group_openid = "g-mock",
+        .message_id = "timeout",
+    }, "nope", 1));
 }
