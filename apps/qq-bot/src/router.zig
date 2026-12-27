@@ -142,13 +142,13 @@ fn trpgCommand(
         if (!std.mem.eql(u8, game.host_id, actor)) return ctx.allocator.dupe(u8, "host only");
         const next_round = game.round_id + 1;
         const next_deadline = ctx.clock.nowMs() + ctx.games.action_timeout_ms;
-        _ = try ctx.timers.arm(key, next_deadline, next_round);
+        _ = try ctx.timers.arm(game.key, next_deadline, next_round);
         const began = ctx.games.begin(game, ctx.clock) catch |err| {
-            ctx.timers.cancel(key, next_round);
+            ctx.timers.cancel(game.key, next_round);
             return err;
         };
         if (!began) {
-            ctx.timers.cancel(key, next_round);
+            ctx.timers.cancel(game.key, next_round);
             return ctx.allocator.dupe(u8, "cannot begin");
         }
         ctx.sessions.checkpoint(conv);
@@ -177,7 +177,7 @@ fn trpgCommand(
     if (std.mem.eql(u8, parsed.name, "stop")) {
         if (!std.mem.eql(u8, game.host_id, actor)) return ctx.allocator.dupe(u8, "host only");
         game.phase = .ending;
-        ctx.timers.cancel(key, game.round_id);
+        ctx.timers.cancel(game.key, game.round_id);
         return ctx.allocator.dupe(u8, "trpg stopped");
     }
     if (std.mem.eql(u8, parsed.name, "delete")) {
@@ -250,6 +250,12 @@ fn applyNav(
                 error.PendingRound => return ctx.allocator.dupe(u8, "cannot fork"),
                 else => |e| return e,
             };
+            ctx.timers.cancel(game.key, game.round_id);
+            if (forked.phase == .action_collection) {
+                forked.deadline_ms = ctx.clock.nowMs() + ctx.games.action_timeout_ms;
+                forked.round_id = if (forked.round_id == 0) 1 else forked.round_id;
+                _ = try ctx.timers.arm(forked.key, forked.deadline_ms, forked.round_id);
+            }
             try ctx.sessions.recordActiveGame(conv, forked.key);
             ctx.sessions.checkpoint(conv);
             return std.fmt.allocPrint(ctx.allocator, "forked {s}", .{forked.key});
@@ -257,7 +263,11 @@ fn applyNav(
         .switch_game => {
             const next = ctx.games.get(target) orelse return ctx.allocator.dupe(u8, "unknown game");
             game.paused = true;
+            ctx.timers.cancel(game.key, game.round_id);
             next.paused = false;
+            if (next.phase == .action_collection or pendingNarration(next)) {
+                _ = try ctx.timers.arm(next.key, next.deadline_ms, next.round_id);
+            }
             try ctx.sessions.recordActiveGame(conv, next.key);
             return std.fmt.allocPrint(ctx.allocator, "switched {s}", .{next.key});
         },
@@ -302,12 +312,7 @@ pub fn finishTimeout(ctx: *Context, conv: *session_mod.Session, key: []const u8)
 }
 
 pub fn finishGameTimeout(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game) !?[]u8 {
-    if (game.paused) {
-        if (game.phase == .action_collection or pendingNarration(game)) {
-            _ = try ctx.timers.arm(game.channel_key, game.deadline_ms, game.round_id);
-        }
-        return null;
-    }
+    if (game.paused) return null;
     if (pendingNarration(game)) return try finishRound(ctx, conv, game);
     if (!aggregate.Store.timeoutDue(game, ctx.clock)) return null;
     return try finishRound(ctx, conv, game);
@@ -341,11 +346,11 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
     if (game.phase == .narration) {
         const next_deadline = ctx.clock.nowMs() + ctx.games.action_timeout_ms;
         const next_round = game.round_id + 1;
-        _ = try ctx.timers.arm(game.channel_key, next_deadline, next_round);
+        _ = try ctx.timers.arm(game.key, next_deadline, next_round);
         ctx.games.openLiveCollection(game, ctx.clock);
-        ctx.timers.cancel(game.channel_key, previous_round);
+        ctx.timers.cancel(game.key, previous_round);
     } else if (game.phase == .action_collection) {
-        _ = try ctx.timers.arm(game.channel_key, game.deadline_ms, game.round_id);
+        _ = try ctx.timers.arm(game.key, game.deadline_ms, game.round_id);
     }
     return reply;
 }
@@ -850,9 +855,9 @@ test "failed finishRound resumes narration without rerolling" {
     try std.testing.expectEqualStrings("action recorded", later);
 }
 
-fn liveTimerArmed(harness: *TestHarness, channel_key: []const u8, round_id: u32) bool {
+fn liveTimerArmed(harness: *TestHarness, game_key: []const u8, round_id: u32) bool {
     for (harness.timers.timers.items) |timer| {
-        if (!timer.fired and timer.round_id == round_id and std.mem.eql(u8, timer.host_key, channel_key)) return true;
+        if (!timer.fired and timer.round_id == round_id and std.mem.eql(u8, timer.host_key, game_key)) return true;
     }
     return false;
 }
@@ -886,7 +891,7 @@ test "failed resolve keeps the collection timer armed" {
     defer harness.deinit();
     try startCollectingGroup(&harness, "g-timer", "host", "p2");
     const game = harness.games.getByChannel("group:g-timer", null).?;
-    try std.testing.expect(liveTimerArmed(&harness, "group:g-timer", game.round_id));
+    try std.testing.expect(liveTimerArmed(&harness, game.key, game.round_id));
     var long_id: [65]u8 = undefined;
     @memset(&long_id, 'x');
     try game.players.append(harness.allocator, .{ .id = try harness.allocator.dupe(u8, &long_id) });
@@ -894,7 +899,7 @@ test "failed resolve keeps the collection timer armed" {
     try std.testing.expectError(error.InvalidCharacterId, handle(&harness.ctx, groupMsg("m-timer-late", "g-timer", "host", "look around")));
     try std.testing.expect(game.phase == .action_collection);
     try std.testing.expect(!game.committed);
-    try std.testing.expect(liveTimerArmed(&harness, "group:g-timer", game.round_id));
+    try std.testing.expect(liveTimerArmed(&harness, game.key, game.round_id));
     const bad = game.players.pop().?;
     harness.allocator.free(bad.id);
 }
@@ -914,7 +919,7 @@ test "failed timer arm leaves narration pending" {
     const game = harness.games.getByChannel("group:g-arm", null).?;
     try std.testing.expect(game.committed);
     try std.testing.expect(game.phase == .narration);
-    try std.testing.expect(liveTimerArmed(&harness, "group:g-arm", game.round_id));
+    try std.testing.expect(liveTimerArmed(&harness, game.key, game.round_id));
 }
 
 test "roll propagates roster errors instead of invalid dice" {

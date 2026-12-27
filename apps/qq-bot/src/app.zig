@@ -369,13 +369,11 @@ pub const App = struct {
 
     fn drainTimers(self: *App) !void {
         while (self.timers.due(self.clock.clock().nowMs())) |timer| {
-            const session = try self.sessions.open(timer.host_key);
-            const reply = if (self.games.getByChannelRound(timer.host_key, timer.round_id)) |game|
-                try router.finishGameTimeout(&self.ctx, session, game) orelse continue
-            else
-                try router.finishTimeout(&self.ctx, session, timer.host_key) orelse continue;
+            const game = self.games.get(timer.host_key) orelse continue;
+            const session = try self.sessions.open(game.channel_key);
+            const reply = try router.finishGameTimeout(&self.ctx, session, game) orelse continue;
             defer self.allocator.free(reply);
-            const target = targetFromChannel(timer.host_key, session);
+            const target = targetFromChannel(game.channel_key, session);
             try self.outbox.enqueue(target, reply);
             try self.persistNow();
             try self.drainOutbox();
@@ -990,4 +988,97 @@ test "roll on the app path keeps invalid dice distinct from roster errors" {
     try std.testing.expect(!std.mem.eql(u8, roster_reply, "invalid dice"));
     const bad = game.players.pop().?;
     app.allocator.free(bad.id);
+}
+
+fn liveTimerCount(app: *App, game_key: []const u8) usize {
+    var count: usize = 0;
+    for (app.timers.timers.items) |timer| {
+        if (!timer.fired and std.mem.eql(u8, timer.host_key, game_key)) count += 1;
+    }
+    return count;
+}
+
+test "second begun game keeps its own collection timer" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var pending_key: [16]u8 = undefined;
+    var pending_key_len: usize = 0;
+    var second_key: [16]u8 = undefined;
+    var second_key_len: usize = 0;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        app.mock_model.reply = "The lantern answers.";
+        try app.handleAndReply(groupAppMsg("m-col-start", "g-col", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-col-begin", "g-col", "host", "/trpg begin"));
+        app.crash_point = .after_resolve;
+        try app.handleAndReply(groupAppMsg("m-col-act", "g-col", "host", "look around"));
+        const pending = app.games.getByChannel("group:g-col", null).?;
+        try std.testing.expect(pending.committed);
+        try std.testing.expect(pending.phase == .narration);
+        try std.testing.expectEqual(@as(u32, 1), pending.round_id);
+        @memcpy(pending_key[0..pending.key.len], pending.key);
+        pending_key_len = pending.key.len;
+        app.crash_point = .none;
+        try app.handleAndReply(groupAppMsg("m-col-start-b", "g-col", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-col-begin-b", "g-col", "host", "/trpg begin"));
+        const second = app.games.getByChannel("group:g-col", null).?;
+        try std.testing.expect(!std.mem.eql(u8, second.key, pending.key));
+        try std.testing.expectEqual(@as(u32, 1), second.round_id);
+        try std.testing.expect(second.phase == .action_collection);
+        try std.testing.expect(pending.phase == .narration);
+        try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, pending.key));
+        try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, second.key));
+        @memcpy(second_key[0..second.key.len], second.key);
+        second_key_len = second.key.len;
+        try app.persistNow();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    const resumed = app.games.get(pending_key[0..pending_key_len]).?;
+    const second = app.games.get(second_key[0..second_key_len]).?;
+    try std.testing.expect(resumed.phase == .action_collection);
+    try std.testing.expect(second.phase == .action_collection);
+    try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, resumed.key));
+    try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, second.key));
+}
+
+test "paused expired collection window does not hang drainTimers" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.action_timeout_ms = 40;
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try app.handleAndReply(groupAppMsg("m-pz-start", "g-pz", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-pz-begin", "g-pz", "host", "/trpg begin"));
+    const first = app.games.getByChannel("group:g-pz", null).?;
+    var first_key: [16]u8 = undefined;
+    @memcpy(first_key[0..first.key.len], first.key);
+    const first_key_len = first.key.len;
+    try app.handleAndReply(groupAppMsg("m-pz-start-b", "g-pz", "host", "/trpg start lantern"));
+    try app.handleAndReply(groupAppMsg("m-pz-switch-a", "g-pz", "host", "/trpg switch game-1"));
+    try app.handleAndReply(groupAppMsg("m-pz-confirm-a", "g-pz", "host", "/trpg confirm"));
+    try app.handleAndReply(groupAppMsg("m-pz-switch-b", "g-pz", "host", "/trpg switch game-2"));
+    try app.handleAndReply(groupAppMsg("m-pz-confirm-b", "g-pz", "host", "/trpg confirm"));
+    const paused = app.games.get(first_key[0..first_key_len]).?;
+    try std.testing.expect(paused.paused);
+    try std.testing.expect(paused.phase == .action_collection);
+    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try app.handleAndReply(groupAppMsg("m-pz-help", "g-pz", "host", "/help"));
+    try std.testing.expect(paused.paused);
+    try std.testing.expect(paused.phase == .action_collection);
+    try app.handleAndReply(groupAppMsg("m-pz-switch-c", "g-pz", "host", "/trpg switch game-1"));
+    try app.handleAndReply(groupAppMsg("m-pz-confirm-c", "g-pz", "host", "/trpg confirm"));
+    const resumed = app.games.get(first_key[0..first_key_len]).?;
+    try std.testing.expect(!resumed.paused);
+    try std.testing.expect(resumed.phase == .action_collection);
+    try std.testing.expectEqual(@as(usize, 1), liveTimerCount(&app, resumed.key));
 }

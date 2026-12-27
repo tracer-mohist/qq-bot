@@ -169,15 +169,6 @@ pub const Store = struct {
         return null;
     }
 
-    pub fn getByChannelRound(self: *Store, channel_key: []const u8, round_id: u32) ?*Game {
-        var it = self.games.iterator();
-        while (it.next()) |entry| {
-            const game = entry.value_ptr.*;
-            if (game.round_id == round_id and std.mem.eql(u8, game.channel_key, channel_key)) return game;
-        }
-        return null;
-    }
-
     pub fn pause(game: *Game) void {
         game.paused = true;
     }
