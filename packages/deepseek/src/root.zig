@@ -23,6 +23,10 @@ pub const ChatCompletion = types.ChatCompletion;
 pub const ChatCompletionChunk = types.ChatCompletionChunk;
 pub const Message = types.Message;
 pub const Role = types.Role;
+pub const Tool = types.Tool;
+pub const ToolChoice = types.ToolChoice;
+pub const ResponseFormat = types.ResponseFormat;
+pub const parseJsonContent = types.parseJsonContent;
 
 test {
     std.testing.refAllDecls(@This());

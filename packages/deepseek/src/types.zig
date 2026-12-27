@@ -16,8 +16,57 @@ pub const Role = enum {
 
 pub const Message = struct {
     role: Role,
-    content: []const u8,
+    content: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    tool_call_id: ?[]const u8 = null,
+    tool_calls: ?[]const ToolCall = null,
+};
+
+pub const ResponseFormat = struct {
+    type: Type,
+
+    pub const Type = enum {
+        text,
+        json_object,
+    };
+};
+
+pub const FunctionDefinition = struct {
+    name: []const u8,
+    description: ?[]const u8 = null,
+    parameters: ?std.json.Value = null,
+    strict: ?bool = null,
+};
+
+pub const Tool = struct {
+    type: []const u8 = "function",
+    function: FunctionDefinition,
+};
+
+pub const ToolChoice = union(enum) {
+    none,
+    auto,
+    required,
+    function: []const u8,
+
+    pub fn jsonStringify(choice: ToolChoice, jw: anytype) !void {
+        switch (choice) {
+            .none => try jw.write("none"),
+            .auto => try jw.write("auto"),
+            .required => try jw.write("required"),
+            .function => |name| {
+                try jw.beginObject();
+                try jw.objectField("type");
+                try jw.write("function");
+                try jw.objectField("function");
+                try jw.beginObject();
+                try jw.objectField("name");
+                try jw.write(name);
+                try jw.endObject();
+                try jw.endObject();
+            },
+        }
+    }
 };
 
 pub const Thinking = struct {
@@ -51,6 +100,9 @@ pub const ChatRequest = struct {
     temperature: ?f32 = null,
     top_p: ?f32 = null,
     user_id: ?[]const u8 = null,
+    tools: ?[]const Tool = null,
+    tool_choice: ?ToolChoice = null,
+    response_format: ?ResponseFormat = null,
 };
 
 pub const Usage = struct {
@@ -155,6 +207,19 @@ pub fn isRetryable(kind: FailureKind) bool {
     return kind == .rate_limited or kind == .server_error;
 }
 
+/// Parse a JSON object from assistant `content` when `response_format` is
+/// `json_object`. The returned parse owns its allocations.
+pub fn parseJsonContent(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    content: []const u8,
+) std.json.ParseError(std.json.Scanner)!std.json.Parsed(T) {
+    return std.json.parseFromSlice(T, allocator, content, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+}
+
 test "classifies HTTP 429 and 5xx as retryable" {
     try std.testing.expectEqual(FailureKind.rate_limited, classifyStatus(.too_many_requests).?);
     try std.testing.expectEqual(FailureKind.server_error, classifyStatus(.internal_server_error).?);
@@ -232,4 +297,64 @@ test "parses a streaming chunk and a DeepSeek error envelope" {
     });
     defer envelope.deinit();
     try std.testing.expectEqualStrings("Rate limit reached", envelope.value.@"error".message);
+}
+
+test "serializes tools, tool_choice, and json_object response_format" {
+    var schema = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"object","properties":{"q":{"type":"string"}}}
+    , .{});
+    defer schema.deinit();
+
+    const request: ChatRequest = .{
+        .messages = &.{
+            .{ .role = .user, .content = "weather" },
+            .{ .role = .assistant, .content = null, .tool_calls = &.{.{
+                .id = "call_1",
+                .function = .{ .name = "lookup", .arguments = "{\"q\":\"x\"}" },
+            }} },
+            .{ .role = .tool, .content = "ok", .tool_call_id = "call_1" },
+        },
+        .tools = &.{.{
+            .function = .{
+                .name = "lookup",
+                .description = "lookup",
+                .parameters = schema.value,
+            },
+        }},
+        .tool_choice = .{ .function = "lookup" },
+        .response_format = .{ .type = .json_object },
+        .thinking = .{ .type = .disabled },
+    };
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, request, .{
+        .emit_null_optional_fields = false,
+    });
+    defer std.testing.allocator.free(json);
+
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"tools\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"lookup\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"tool_choice\":{\"type\":\"function\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"response_format\":{\"type\":\"json_object\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"tool_call_id\":\"call_1\"") != null);
+}
+
+test "parses tool_calls and json_object assistant content" {
+    const body =
+        \\{"id":"cmpl-tools","choices":[{"index":0,"finish_reason":"tool_calls",
+        \\ "message":{"role":"assistant","content":null,"tool_calls":[
+        \\{"id":"call_1","type":"function",
+        \\"function":{"name":"lookup","arguments":"{}"}}
+        \\ ]}}]}
+    ;
+    var parsed = try std.json.parseFromSlice(ChatCompletion, std.testing.allocator, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("tool_calls", parsed.value.choices[0].finish_reason.?);
+    try std.testing.expectEqualStrings("lookup", parsed.value.choices[0].message.tool_calls[0].function.name);
+
+    const JsonOut = struct { answer: []const u8 };
+    var json_out = try parseJsonContent(JsonOut, std.testing.allocator, "{\"answer\":\"yes\"}");
+    defer json_out.deinit();
+    try std.testing.expectEqualStrings("yes", json_out.value.answer);
 }

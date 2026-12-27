@@ -8,6 +8,10 @@ DeepSeek Chat Completions client for Zig 0.17.1. The package uses only the Zig s
 
 The client reads `DEEPSEEK_API_KEY` from the process environment. Do not put the key in source, config files, or logs.
 
+## Tools and JSON output
+
+Set `tools`, `tool_choice`, and `response_format` on `ChatRequest`. When `response_format.type` is `json_object`, parse assistant `content` with `parseJsonContent`.
+
 ## Build and test
 
 From this directory:

@@ -517,6 +517,8 @@ const MockServer = struct {
     responses: []const MockResponse,
     handled: std.atomic.Value(usize) = .init(0),
     saw_authorization: std.atomic.Value(bool) = .init(false),
+    saw_tools: std.atomic.Value(bool) = .init(false),
+    saw_json_object: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
 
     fn start(io: Io, responses: []const MockResponse) !MockServer {
@@ -581,6 +583,15 @@ fn handleConnection(mock: *MockServer, stream: Io.net.Stream) !void {
 
     var body_buffer: [4096]u8 = undefined;
     const body_reader = try request.readerExpectContinue(&body_buffer);
+    var request_body: [4096]u8 = undefined;
+    const body_len = try body_reader.readSliceShort(&request_body);
+    const body_slice = request_body[0..body_len];
+    if (std.mem.indexOf(u8, body_slice, "\"tools\"") != null) {
+        mock.saw_tools.store(true, .seq_cst);
+    }
+    if (std.mem.indexOf(u8, body_slice, "\"json_object\"") != null) {
+        mock.saw_json_object.store(true, .seq_cst);
+    }
     _ = try body_reader.discardRemaining();
 
     const index = mock.handled.fetchAdd(1, .seq_cst);
@@ -855,4 +866,103 @@ test "stream idle timeout fires when the body stalls" {
     defer stream.deinit();
 
     try testing.expectError(error.Timeout, stream.next());
+}
+
+test "chatCompletions sends tools and parses tool_calls" {
+    const body =
+        \\{"id":"cmpl-tools","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}
+    ;
+    var mock = try MockServer.start(testing.io, &.{.{ .body = body }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    var schema = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"type":"object"}
+    , .{});
+    defer schema.deinit();
+
+    var completion = try client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "lookup" }},
+        .thinking = .{ .type = .disabled },
+        .tools = &.{.{ .function = .{ .name = "lookup", .parameters = schema.value } }},
+        .tool_choice = .auto,
+    });
+    defer completion.deinit();
+
+    try testing.expect(mock.saw_tools.load(.seq_cst));
+    try testing.expectEqualStrings("tool_calls", completion.value().choices[0].finish_reason.?);
+    try testing.expectEqualStrings("lookup", completion.value().choices[0].message.tool_calls[0].function.name);
+}
+
+test "chatCompletions json_object content parses as structured JSON" {
+    const body =
+        \\{"id":"cmpl-json","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"answer\":\"yes\"}"}}]}
+    ;
+    var mock = try MockServer.start(testing.io, &.{.{ .body = body }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    var completion = try client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "json" }},
+        .thinking = .{ .type = .disabled },
+        .response_format = .{ .type = .json_object },
+    });
+    defer completion.deinit();
+
+    try testing.expect(mock.saw_json_object.load(.seq_cst));
+    const JsonOut = struct { answer: []const u8 };
+    var parsed = try types.parseJsonContent(JsonOut, testing.allocator, completion.value().choices[0].message.content.?);
+    defer parsed.deinit();
+    try testing.expectEqualStrings("yes", parsed.value.answer);
+}
+
+test "streaming tool_calls deltas survive one-byte chunks" {
+    const sse_body =
+        "data: {\"id\":\"cmpl-t\",\"choices\":[{\"delta\":{\"tool_calls\":[{" ++
+        "\"id\":\"call_1\",\"function\":{\"name\":\"lookup\"}}]}}]}\n\n" ++
+        "data: {\"id\":\"cmpl-t\",\"choices\":[{\"delta\":{\"tool_calls\":[{" ++
+        "\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    var mock = try MockServer.start(testing.io, &.{.{
+        .body = sse_body,
+        .content_type = "text/event-stream",
+        .stream_bytes = true,
+    }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    var stream = try client.chatCompletionsStream(.{
+        .messages = &.{.{ .role = .user, .content = "lookup" }},
+        .thinking = .{ .type = .disabled },
+        .tools = &.{.{ .function = .{ .name = "lookup" } }},
+    });
+    defer stream.deinit();
+
+    var saw_name = false;
+    var saw_args = false;
+    while (try stream.next()) |chunk| {
+        if (chunk.choices.len == 0) continue;
+        const calls = chunk.choices[0].delta.tool_calls;
+        if (calls.len == 0) continue;
+        if (std.mem.eql(u8, calls[0].function.name, "lookup")) saw_name = true;
+        if (std.mem.eql(u8, calls[0].function.arguments, "{}")) saw_args = true;
+    }
+    try testing.expect(saw_name);
+    try testing.expect(saw_args);
 }
