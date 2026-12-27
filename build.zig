@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const bot_content = b.dependency("bot_content", .{ .target = target, .optimize = optimize });
     const trpg_core = b.dependency("trpg_core", .{ .target = target, .optimize = optimize });
     const scenario_pack = b.dependency("scenario_pack", .{ .target = target, .optimize = optimize });
+    const narrative_engine = b.dependency("narrative_engine", .{ .target = target, .optimize = optimize });
     const qq_bot_app = b.dependency("qq_bot_app", .{ .target = target, .optimize = optimize });
     const repo_check = b.dependency("repo_check", .{ .target = target, .optimize = optimize });
 
@@ -25,6 +26,7 @@ pub fn build(b: *std.Build) void {
         "packages/bot-content",
         "packages/trpg-core",
         "packages/scenario-pack",
+        "packages/narrative-engine",
         "internal/repo-check",
     };
 
@@ -57,10 +59,12 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(trpg_history_tests).step);
     addScenarioPackTests(b, test_step, scenario_pack);
+    addRootTests(b, test_step, "packages/narrative-engine", "root.zig", target, optimize);
     addRootTests(b, test_step, "apps/qq-bot", "src/main.zig", target, optimize);
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
     _ = qq_api;
     _ = deepseek;
+    _ = narrative_engine;
 
     const git_check_step = b.step("git-check", "Check branch, commit, and tag policy");
     const git_check_run = addRepoCheck(b, repo_check_exe, "git-check");

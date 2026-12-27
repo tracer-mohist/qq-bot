@@ -9,4 +9,5 @@ packages/deepseek
 packages/bot-content
 packages/trpg-core
 packages/scenario-pack
+packages/narrative-engine
 internal/repo-check
