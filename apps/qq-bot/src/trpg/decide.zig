@@ -50,11 +50,15 @@ pub fn initTableRules(allocator: std.mem.Allocator, seed: u64) trpg_core.Game {
     return trpg_core.Game.init(allocator, catalog, seed);
 }
 
-pub fn bindCatalog(game: *aggregate.Game) void {
+pub fn characterIdOk(id: []const u8) bool {
+    return id.len > 0 and id.len <= trpg_core.character.max_name_len;
+}
+
+pub fn bindCatalog(game: *aggregate.Game) error{ CharacterCapacity, InvalidCharacterId }!void {
+    if (game.players.items.len > trpg_core.session.max_characters) return error.CharacterCapacity;
     game.rule_def_len = 0;
     for (game.players.items) |player| {
-        if (game.rule_def_len >= trpg_core.session.max_characters) break;
-        if (player.id.len == 0 or player.id.len > trpg_core.character.max_name_len) continue;
+        if (!characterIdOk(player.id)) return error.InvalidCharacterId;
         game.rule_defs[game.rule_def_len] = .{
             .id = player.id,
             .name = player.id,
@@ -155,7 +159,7 @@ pub fn commitRound(store: *aggregate.Store, game: *aggregate.Game, clock: clock_
             if (payload.items.len > 0) try payload.append(store.allocator, ';');
             try payload.print(store.allocator, "{s}:{d}:1d100={d}", .{
                 action.player_id,
-                checkTarget(game, action.player_id, action.text),
+                try checkTarget(game, action.player_id, action.text),
                 kept,
             });
         }
@@ -167,7 +171,7 @@ pub fn commitRound(store: *aggregate.Store, game: *aggregate.Game, clock: clock_
             if (payload.items.len > 0) try payload.append(store.allocator, ';');
             try payload.print(store.allocator, "{s}:{d}:1d100={d}", .{
                 player.id,
-                checkTarget(game, player.id, ""),
+                try checkTarget(game, player.id, ""),
                 kept,
             });
         }
@@ -186,14 +190,14 @@ pub fn commitRound(store: *aggregate.Store, game: *aggregate.Game, clock: clock_
 }
 
 pub fn prepareGame(game: *aggregate.Game, clock: clock_mod.Clock) !void {
-    bindCatalog(game);
+    try bindCatalog(game);
     if (needsRosterRebuild(game)) {
         const rng_state = game.rules.rngState();
         const allocator = game.rules.allocator;
         game.rules.deinit();
         game.rules = initRules(allocator, game.rules_seed);
         game.rules.restoreRng(rng_state);
-        bindCatalog(game);
+        try bindCatalog(game);
     }
     try ensurePlayable(&game.rules, clock, game.players.items);
 }
@@ -220,7 +224,7 @@ pub fn restoreRules(
 ) !void {
     const clock = clock_mod.Clock{ .ptr = undefined, .nowFn = zeroNow };
     try ensurePlayable(rules, clock, players);
-    const phase = std.meta.stringToEnum(trpg_core.Phase, phase_name) orelse .action_collection;
+    const phase = std.meta.stringToEnum(trpg_core.Phase, phase_name) orelse return error.InvalidPhase;
     if (phase == .resolution or phase == .narration or phase == .ending) {
         try ensureResolution(rules, clock, players);
     }
@@ -264,8 +268,9 @@ fn ensurePlayable(rules: *trpg_core.Game, clock: clock_mod.Clock, players: []con
         if (players.len == 0) {
             if (rules.actor_len == 0) try transact(rules, .{ .add_character = "host" }, clock);
         } else {
+            if (players.len > trpg_core.session.max_characters) return error.CharacterCapacity;
             for (players) |player| {
-                if (player.id.len == 0 or player.id.len > trpg_core.character.max_name_len) continue;
+                if (!characterIdOk(player.id)) return error.InvalidCharacterId;
                 if (hasActor(rules, player.id)) continue;
                 try transact(rules, .{ .add_character = player.id }, clock);
             }
@@ -284,7 +289,7 @@ fn ensureResolution(rules: *trpg_core.Game, clock: clock_mod.Clock, players: []c
 }
 
 fn resolveParticipant(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8, clock: clock_mod.Clock) !u32 {
-    const spec = checkSpec(game, actor_id, action_text);
+    const spec = try checkSpec(game, actor_id, action_text);
     const rules = &game.rules;
     const checked = try rules.transact(.{ .resolve_check = .{
         .actor_id = actor_id,
@@ -303,25 +308,24 @@ const CheckSpec = struct {
     disadvantage: bool = false,
 };
 
-fn checkSpec(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8) CheckSpec {
+fn checkSpec(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8) !CheckSpec {
     const matched = matchScenarioCheck(game.scenario_id, action_text);
     return .{
-        .target = checkTarget(game, actor_id, action_text),
+        .target = try checkTarget(game, actor_id, action_text),
         .advantage = matched.advantage,
         .disadvantage = matched.disadvantage,
     };
 }
 
-fn checkTarget(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8) i16 {
-    const actor = actorById(&game.rules, actor_id) orelse return player_skills[0].value;
+fn checkTarget(game: *aggregate.Game, actor_id: []const u8, action_text: []const u8) !i16 {
+    const actor = actorById(&game.rules, actor_id) orelse return error.UnknownCharacter;
     const def = game.rules.catalog.characters[actor.def_index];
     const matched = matchScenarioCheck(game.scenario_id, action_text);
     if (matched.attr) |attr| {
         return trpg_core.character.effectiveAttr(def, actor, game.rules.catalog.effects, attr);
     }
     if (trpg_core.character.findSkill(def, "spot")) |index| {
-        const value = trpg_core.character.skillValue(actor, index) catch player_skills[0].value;
-        return value;
+        return try trpg_core.character.skillValue(actor, index);
     }
     return trpg_core.character.effectiveAttr(def, actor, game.rules.catalog.effects, .intelligence);
 }
@@ -480,8 +484,7 @@ test "round check uses the acting player and character skill" {
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "mem1", "look around", clock.clock());
-    var live: @import("engine.zig").Live = .{};
-    try store.resolve(game, live.engines(), clock.clock());
+    try store.resolve(game, clock.clock());
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "mem1:40:") != null);
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "host") == null);
     try std.testing.expect(std.mem.indexOf(u8, game.last_resolution, "mem1") != null);
@@ -491,13 +494,12 @@ test "round resolution checks every submitted participant" {
     var store = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80);
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
-    try std.testing.expect(try store.join(game, "p2"));
+    try std.testing.expect((try store.join(game, "p2")) == .joined);
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "spot-theft", clock.clock());
     _ = try store.submitAction(game, "p2", "carry-oil", clock.clock());
-    var live: @import("engine.zig").Live = .{};
-    try store.resolve(game, live.engines(), clock.clock());
+    try store.resolve(game, clock.clock());
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "host:40:") != null);
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, "p2:40:") != null);
     try std.testing.expect(std.mem.indexOf(u8, game.rules.last_tool_payload, ":50:") == null);

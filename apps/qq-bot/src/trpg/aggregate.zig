@@ -130,7 +130,8 @@ pub const Store = struct {
         scenario_id: []const u8,
         host_id: []const u8,
         start_scene: []const u8,
-    ) Allocator.Error!*Game {
+    ) !*Game {
+        if (!@import("decide.zig").characterIdOk(host_id)) return error.InvalidCharacterId;
         const game_id = try std.fmt.allocPrint(self.allocator, "game-{d}", .{self.next_game});
         self.next_game += 1;
         const game = try self.allocator.create(Game);
@@ -153,7 +154,7 @@ pub const Store = struct {
         };
         errdefer game.rules.deinit();
         try game.players.append(self.allocator, .{ .id = try self.allocator.dupe(u8, host_id) });
-        @import("decide.zig").bindCatalog(game);
+        try @import("decide.zig").bindCatalog(game);
         try self.games.put(game.key, game);
         return game;
     }
@@ -174,15 +175,21 @@ pub const Store = struct {
         game.paused = true;
     }
 
-    pub fn join(self: *Store, game: *Game, player_id: []const u8) Allocator.Error!bool {
+    pub const JoinResult = enum { joined, closed, full, invalid_id };
+
+    pub fn join(self: *Store, game: *Game, player_id: []const u8) Allocator.Error!JoinResult {
+        if (!@import("decide.zig").characterIdOk(player_id)) return .invalid_id;
         if (findPlayer(game, player_id)) |player| {
             player.departed = false;
-            return true;
+            return .joined;
         }
-        if (game.phase != .lobby and game.phase != .character_creation) return false;
+        if (game.phase != .lobby and game.phase != .character_creation) return .closed;
+        if (game.players.items.len >= trpg_core.session.max_characters) return .full;
         try game.players.append(self.allocator, .{ .id = try self.allocator.dupe(u8, player_id) });
-        @import("decide.zig").bindCatalog(game);
-        return true;
+        @import("decide.zig").bindCatalog(game) catch |err| switch (err) {
+            error.CharacterCapacity, error.InvalidCharacterId => unreachable,
+        };
+        return .joined;
     }
 
     pub fn begin(self: *Store, game: *Game, clock: clock_mod.Clock) !bool {
@@ -231,16 +238,51 @@ pub const Store = struct {
         return game.phase == .action_collection and !game.committed and clock.nowMs() >= game.deadline_ms;
     }
 
-    pub fn resolve(self: *Store, game: *Game, engines: ports.Engines, clock: clock_mod.Clock) !void {
-        _ = engines;
+    pub fn resolve(self: *Store, game: *Game, clock: clock_mod.Clock) !void {
+        const saved_phase = game.phase;
+        const saved_committed = game.committed;
+        const saved_roll = game.recorded_roll;
+        var saved_narration: ?[]u8 = try self.allocator.dupe(u8, game.recorded_narration);
+        defer if (saved_narration) |text| self.allocator.free(text);
+        var saved_resolution: ?[]u8 = try self.allocator.dupe(u8, game.last_resolution);
+        defer if (saved_resolution) |text| self.allocator.free(text);
+        const saved_rules_phase = game.rules.phase;
+        const saved_rng = game.rules.rngState();
+        const saved_tool_name = try self.allocator.dupe(u8, game.rules.last_tool_name);
+        defer self.allocator.free(saved_tool_name);
+        const saved_tool_payload = try self.allocator.dupe(u8, game.rules.last_tool_payload);
+        defer self.allocator.free(saved_tool_payload);
+        const saved_roll_expr = try self.allocator.dupe(u8, game.rules.last_roll_expr);
+        defer self.allocator.free(saved_roll_expr);
+        const saved_last_roll = game.rules.last_roll;
+        const saved_actor_len = game.rules.actor_len;
+        const saved_actors = game.rules.actors;
+        errdefer {
+            game.phase = saved_phase;
+            game.committed = saved_committed;
+            game.recorded_roll = saved_roll;
+            self.allocator.free(game.recorded_narration);
+            game.recorded_narration = saved_narration.?;
+            saved_narration = null;
+            self.allocator.free(game.last_resolution);
+            game.last_resolution = saved_resolution.?;
+            saved_resolution = null;
+            game.rules.phase = saved_rules_phase;
+            game.rules.restoreRng(saved_rng);
+            game.rules.actor_len = saved_actor_len;
+            game.rules.actors = saved_actors;
+            game.rules.last_roll = saved_last_roll;
+            restoreOwned(&game.rules, &game.rules.last_tool_name, saved_tool_name);
+            restoreOwned(&game.rules, &game.rules.last_tool_payload, saved_tool_payload);
+            restoreOwned(&game.rules, &game.rules.last_roll_expr, saved_roll_expr);
+        }
         try clearRecordedNarration(self.allocator, game);
         game.phase = .resolution;
-        const roll_value = try @import("decide.zig").commitRound(self, game, clock);
+        _ = try @import("decide.zig").commitRound(self, game, clock);
         var summary: std.ArrayList(u8) = .empty;
         errdefer summary.deinit(self.allocator);
         try summary.appendSlice(self.allocator, "resolved ");
         try summary.appendSlice(self.allocator, game.rules.last_tool_payload);
-        try summary.print(self.allocator, " kept={d}", .{roll_value});
         for (game.actions.items) |action| {
             try summary.appendSlice(self.allocator, " | ");
             try summary.appendSlice(self.allocator, action.player_id);
@@ -272,8 +314,8 @@ pub const Store = struct {
     }
 
     pub fn narrate(self: *Store, game: *Game, engines: ports.Engines, model: ports.Model, clock: clock_mod.Clock) Allocator.Error![]u8 {
+        _ = clock;
         if (game.recorded_narration.len > 0) {
-            self.restoreCommittedCollection(game);
             return self.allocator.dupe(u8, game.recorded_narration);
         }
         if (game.model_calls < 2) {
@@ -287,7 +329,6 @@ pub const Store = struct {
                 if (text.len > 0) {
                     self.allocator.free(game.recorded_narration);
                     game.recorded_narration = try self.allocator.dupe(u8, text);
-                    self.openLiveCollection(game, clock);
                     return self.allocator.dupe(u8, text);
                 }
             }
@@ -303,11 +344,10 @@ pub const Store = struct {
         game.scene_id = try self.allocator.dupe(u8, result.scene_id);
         self.allocator.free(game.recorded_narration);
         game.recorded_narration = try self.allocator.dupe(u8, result.reply);
-        self.openLiveCollection(game, clock);
         return self.allocator.dupe(u8, result.reply);
     }
 
-    fn openLiveCollection(self: *Store, game: *Game, clock: clock_mod.Clock) void {
+    pub fn openLiveCollection(self: *Store, game: *Game, clock: clock_mod.Clock) void {
         game.phase = .action_collection;
         game.committed = false;
         game.model_calls = 0;
@@ -316,14 +356,7 @@ pub const Store = struct {
         clearActions(self.allocator, game);
     }
 
-    fn restoreCommittedCollection(self: *Store, game: *Game) void {
-        if (game.phase == .narration) clearActions(self.allocator, game);
-        game.phase = .action_collection;
-        game.committed = false;
-        game.model_calls = 0;
-    }
-
-    pub fn forkFrom(self: *Store, original: *Game, host_id: []const u8) Allocator.Error!*Game {
+    pub fn forkFrom(self: *Store, original: *Game, host_id: []const u8) !*Game {
         original.paused = true;
         const forked = try self.start(original.channel_key, original.scenario_id, host_id, original.scene_id);
         forked.phase = original.phase;
@@ -440,7 +473,7 @@ pub const Store = struct {
         }
         var games = self.games.iterator();
         while (games.next()) |entry| {
-            @import("decide.zig").bindCatalog(entry.value_ptr.*);
+            @import("decide.zig").bindCatalog(entry.value_ptr.*) catch return error.CorruptGameSnapshot;
         }
         for (pending_rules.items) |pending| {
             try self.loadRules(pending, false);
@@ -522,6 +555,8 @@ pub const Store = struct {
         try requireEnd(&fields);
         const game = self.games.get(game_id) orelse return error.CorruptGameSnapshot;
         if (findPlayer(game, player_id) == null) {
+            if (!@import("decide.zig").characterIdOk(player_id)) return error.CorruptGameSnapshot;
+            if (game.players.items.len >= trpg_core.session.max_characters) return error.CorruptGameSnapshot;
             try game.players.append(self.allocator, .{
                 .id = try self.allocator.dupe(u8, player_id),
                 .departed = departed,
@@ -573,7 +608,7 @@ pub const Store = struct {
             return;
         }
         const game = self.games.get(key) orelse return error.CorruptGameSnapshot;
-        @import("decide.zig").bindCatalog(game);
+        @import("decide.zig").bindCatalog(game) catch return error.CorruptGameSnapshot;
         try @import("decide.zig").restoreRules(&game.rules, phase, rng_state, tool_name, tool_payload, roll_expr, roll_total, game.players.items);
     }
 
@@ -687,6 +722,15 @@ fn clearActions(allocator: Allocator, game: *Game) void {
     game.actions.clearRetainingCapacity();
 }
 
+fn restoreOwned(rules: *trpg_core.Game, field: *[]const u8, saved: []const u8) void {
+    if (field.*.ptr == saved.ptr and field.*.len == saved.len) return;
+    const owned = rules.allocator.dupe(u8, saved) catch {
+        field.* = saved;
+        return;
+    };
+    field.* = owned;
+}
+
 fn clearRecordedNarration(allocator: Allocator, game: *Game) Allocator.Error!void {
     const empty = try allocator.dupe(u8, "");
     allocator.free(game.recorded_narration);
@@ -727,7 +771,7 @@ test "host transfer and departure" {
     var store = Store.init(std.testing.allocator, 1, 60_000, 80);
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
-    try std.testing.expect(try store.join(game, "p2"));
+    try std.testing.expect((try store.join(game, "p2")) == .joined);
     try std.testing.expect(store.transferHost(game, "host", "p2"));
     try std.testing.expectEqualStrings("p2", game.host_id);
     store.depart(game, "p2");
@@ -741,8 +785,7 @@ test "recorded roll survives snapshot restore" {
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
-    var live: @import("engine.zig").Live = .{};
-    try store.resolve(game, live.engines(), clock.clock());
+    try store.resolve(game, clock.clock());
     const roll = game.recorded_roll;
     try std.testing.expect(roll >= 1 and roll <= 100);
     try std.testing.expectEqualStrings("rules/check", game.rules.last_tool_name);
@@ -764,8 +807,7 @@ test "round resolve commits recorded_roll through persisted trpg-core apply" {
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
-    var live: @import("engine.zig").Live = .{};
-    try store.resolve(game, live.engines(), clock.clock());
+    try store.resolve(game, clock.clock());
     try std.testing.expectEqualStrings("rules/check", game.rules.last_tool_name);
     try std.testing.expect(game.rules.phase == .resolution);
     const eq = std.mem.lastIndexOfScalar(u8, game.rules.last_tool_payload, '=') orelse return error.TestUnexpectedResult;
@@ -816,8 +858,10 @@ const NarrateModel = struct {
 fn finishNarratedRound(store: *Store, game: *Game, clock: clock_mod.Clock, model: ports.Model) ![]u8 {
     var live: @import("engine.zig").Live = .{};
     _ = try store.submitAction(game, game.host_id, "open the gate", clock);
-    try store.resolve(game, live.engines(), clock);
-    return store.narrate(game, live.engines(), model, clock);
+    try store.resolve(game, clock);
+    const reply = try store.narrate(game, live.engines(), model, clock);
+    store.openLiveCollection(game, clock);
+    return reply;
 }
 
 test "non-empty model narration opens a future collection window" {
@@ -858,26 +902,32 @@ test "empty or failed model narration still opens a future collection window" {
     try std.testing.expect(failed_game.deadline_ms > clock.clock().nowMs());
 }
 
-test "recorded narration replay restores the committed collection window" {
+test "recorded narration replay keeps the committed narration without rerolling" {
     var store = Store.init(std.testing.allocator, 1, 60_000, 80);
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
+    var live: @import("engine.zig").Live = .{};
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    try store.resolve(game, clock.clock());
     var model = NarrateModel{};
-    const first = try finishNarratedRound(&store, game, clock.clock(), model.model());
+    const first = try store.narrate(game, live.engines(), model.model(), clock.clock());
     defer std.testing.allocator.free(first);
-    const committed_deadline = game.deadline_ms;
-    try std.testing.expect(committed_deadline > clock.clock().nowMs());
+    const roll = game.recorded_roll;
+    const rng_state = game.rules.rngState();
+    try std.testing.expect(game.phase == .narration);
+    try std.testing.expect(game.committed);
 
     clock.advance(5_000);
-    game.phase = .narration;
-    var live: @import("engine.zig").Live = .{};
     const replayed = try store.narrate(game, live.engines(), model.model(), clock.clock());
     defer std.testing.allocator.free(replayed);
     try std.testing.expectEqualStrings(first, replayed);
-    try std.testing.expectEqual(committed_deadline, game.deadline_ms);
+    try std.testing.expectEqual(roll, game.recorded_roll);
+    try std.testing.expectEqual(rng_state.s, game.rules.rngState().s);
 
+    store.openLiveCollection(game, clock.clock());
+    const committed_deadline = game.deadline_ms;
     const encoded = try store.encode(std.testing.allocator);
     defer std.testing.allocator.free(encoded);
     var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
@@ -885,7 +935,6 @@ test "recorded narration replay restores the committed collection window" {
     try restored.load(encoded);
     const loaded = restored.get(game.key).?;
     try std.testing.expectEqual(committed_deadline, loaded.deadline_ms);
-
     try std.testing.expect(!Store.timeoutDue(loaded, clock.clock()));
     clock.advance(committed_deadline - clock.clock().nowMs());
     try std.testing.expect(Store.timeoutDue(loaded, clock.clock()));
@@ -900,31 +949,48 @@ test "timeout-ended round still opens a future collection window" {
     clock.advance(60_000);
     try std.testing.expect(Store.timeoutDue(game, clock.clock()));
     var live: @import("engine.zig").Live = .{};
-    try store.resolve(game, live.engines(), clock.clock());
+    try store.resolve(game, clock.clock());
     var model = NarrateModel{ .reply = "" };
     const reply = try store.narrate(game, live.engines(), model.model(), clock.clock());
     defer std.testing.allocator.free(reply);
+    store.openLiveCollection(game, clock.clock());
     try std.testing.expect(game.deadline_ms > clock.clock().nowMs());
     const accepted = try store.submitAction(game, "host", "check the oil", clock.clock());
     try std.testing.expect(accepted == .accepted);
 }
 
-test "recorded narration replay does not roll the committed round again" {
+test "join rejects a ninth player and an unusable character id" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    try std.testing.expect((try store.join(game, "")) == .invalid_id);
+    var index: u8 = 1;
+    while (index < trpg_core.session.max_characters) : (index += 1) {
+        var buf: [8]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "p{d}", .{index});
+        try std.testing.expect((try store.join(game, id)) == .joined);
+    }
+    try std.testing.expectEqual(@as(usize, trpg_core.session.max_characters), game.players.items.len);
+    try std.testing.expect((try store.join(game, "p-extra")) == .full);
+    try std.testing.expectEqual(@as(usize, trpg_core.session.max_characters), game.players.items.len);
+}
+
+test "failed resolve leaves the collecting game unchanged" {
     var store = Store.init(std.testing.allocator, 1, 60_000, 80);
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
-    var model = NarrateModel{};
-    const first = try finishNarratedRound(&store, game, clock.clock(), model.model());
-    defer std.testing.allocator.free(first);
-    const roll = game.recorded_roll;
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    var long_id: [65]u8 = undefined;
+    @memset(&long_id, 'x');
+    try game.players.append(store.allocator, .{ .id = try store.allocator.dupe(u8, &long_id) });
+    const phase = game.phase;
     const rng_state = game.rules.rngState();
-    game.phase = .narration;
-    var live: @import("engine.zig").Live = .{};
-    const replayed = try store.narrate(game, live.engines(), model.model(), clock.clock());
-    defer std.testing.allocator.free(replayed);
-    try std.testing.expectEqual(roll, game.recorded_roll);
+    try std.testing.expectError(error.InvalidCharacterId, store.resolve(game, clock.clock()));
+    try std.testing.expect(game.phase == phase);
+    try std.testing.expect(!game.committed);
+    try std.testing.expectEqual(@as(u32, 0), game.recorded_roll);
     try std.testing.expectEqual(rng_state.s, game.rules.rngState().s);
 }
 

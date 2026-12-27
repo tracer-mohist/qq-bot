@@ -28,6 +28,7 @@ pub const CrashPoint = enum {
     after_intent,
     after_commit_before_send,
     after_send_before_ack,
+    after_resolve,
 };
 
 pub const MockQq = struct {
@@ -101,6 +102,7 @@ pub const App = struct {
     tools: tool_tree.Store,
     crash_point: CrashPoint = .none,
     persist_on_deinit: bool = true,
+    fail_after_resolve: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -214,6 +216,7 @@ pub const App = struct {
             .event_log = &self.event_log,
             .model_calls = &self.model_calls,
             .tools = &self.tools,
+            .fail_after_resolve = self.fail_after_resolve,
         };
     }
 
@@ -299,6 +302,8 @@ pub const App = struct {
         try self.recordIntent("model", message.message_id);
         try self.persistNow();
         if (self.crash_point == .after_intent) return error.SimulatedCrash;
+        self.fail_after_resolve = self.crash_point == .after_resolve;
+        self.ctx.fail_after_resolve = self.fail_after_resolve;
         const reply = router.handle(&self.ctx, message) catch {
             const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
             defer self.allocator.free(fallback);
@@ -346,6 +351,21 @@ pub const App = struct {
         try self.drainOutbox();
         self.dedup.markAcked(&keys);
         try self.persistNow();
+    }
+
+    fn resumePendingRounds(self: *App) !void {
+        var it = self.games.games.iterator();
+        while (it.next()) |entry| {
+            const game = entry.value_ptr.*;
+            if (!(game.committed and (game.phase == .resolution or game.phase == .narration))) continue;
+            const session = try self.sessions.open(game.channel_key);
+            const reply = try router.finishTimeout(&self.ctx, session, game.channel_key) orelse continue;
+            defer self.allocator.free(reply);
+            const target = targetFromChannel(game.channel_key, session);
+            try self.outbox.enqueue(target, reply);
+            try self.persistNow();
+            try self.drainOutbox();
+        }
     }
 
     fn drainTimers(self: *App) !void {
@@ -413,7 +433,6 @@ pub const App = struct {
         defer self.allocator.free(tools);
         const bytes = try persist.encodeSnapshot(self.allocator, .{
             .prng_seed = self.runtime.prng_seed,
-            .prng_draws = 0,
             .dedup = dedup,
             .sessions = sessions,
             .games = games,
@@ -464,6 +483,7 @@ pub const App = struct {
         }
         var replay = Replay{ .app = self };
         try self.event_log.replayAfter(self.allocator, snapshot_seq, &replay);
+        try self.resumePendingRounds();
         try self.drainTimers();
         try self.drainOutbox();
     }
@@ -779,4 +799,97 @@ test "corrupt current snapshot restores previous committed state" {
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
     try std.testing.expect(app.dedup.lookup(&.{"m-prev"}) != null);
+}
+
+fn groupAppMsg(message_id: []const u8, group: []const u8, member: []const u8, content: []const u8) ports.InboundMessage {
+    return .{
+        .kind = .group,
+        .message_id = message_id,
+        .content = content,
+        .group_openid = group,
+        .member_openid = member,
+    };
+}
+
+test "restart keeps the committed collection deadline" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.action_timeout_ms = 60_000;
+    var deadline_ms: i64 = 0;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(groupAppMsg("m-dl-start", "g-dl", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-dl-begin", "g-dl", "host", "/trpg begin"));
+        try app.handleAndReply(groupAppMsg("m-dl-act", "g-dl", "host", "look around"));
+        const game = app.games.getByChannel("group:g-dl", null).?;
+        deadline_ms = game.deadline_ms;
+        try std.testing.expect(deadline_ms > app.clock.clock().nowMs());
+        try std.testing.expect(game.phase == .action_collection);
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    const loaded = app.games.getByChannel("group:g-dl", null).?;
+    try std.testing.expectEqual(deadline_ms, loaded.deadline_ms);
+    try std.testing.expect(loaded.phase == .action_collection);
+}
+
+test "restart times out a collection window that expired during downtime" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.action_timeout_ms = 40;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(groupAppMsg("m-ex-start", "g-ex", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-ex-begin", "g-ex", "host", "/trpg begin"));
+        try app.handleAndReply(groupAppMsg("m-ex-act", "g-ex", "host", "look around"));
+        const game = app.games.getByChannel("group:g-ex", null).?;
+        try std.testing.expect(game.phase == .action_collection);
+    }
+    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    const loaded = app.games.getByChannel("group:g-ex", null).?;
+    try std.testing.expect(loaded.phase == .action_collection);
+    try std.testing.expect(loaded.deadline_ms > app.clock.clock().nowMs());
+    try std.testing.expect(app.mock_qq.sends.items.len >= 1);
+}
+
+test "restart resumes a committed round that was not narrated" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var recorded_roll: u32 = 0;
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        app.mock_model.reply = "The lantern answers.";
+        try app.handleAndReply(groupAppMsg("m-rs-start", "g-rs", "host", "/trpg start lantern"));
+        try app.handleAndReply(groupAppMsg("m-rs-begin", "g-rs", "host", "/trpg begin"));
+        app.crash_point = .after_resolve;
+        try app.handleAndReply(groupAppMsg("m-rs-act", "g-rs", "host", "look around"));
+        const game = app.games.getByChannel("group:g-rs", null).?;
+        try std.testing.expect(game.committed);
+        try std.testing.expect(game.phase == .narration);
+        recorded_roll = game.recorded_roll;
+        try std.testing.expect(recorded_roll >= 1);
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    const loaded = app.games.getByChannel("group:g-rs", null).?;
+    try std.testing.expectEqual(recorded_roll, loaded.recorded_roll);
+    try std.testing.expect(loaded.phase == .action_collection);
+    try std.testing.expect(loaded.deadline_ms > app.clock.clock().nowMs());
 }

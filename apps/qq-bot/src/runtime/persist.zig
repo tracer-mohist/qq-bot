@@ -11,7 +11,6 @@ pub const Error = error{CorruptSnapshot} || Allocator.Error;
 
 pub const Snapshot = struct {
     prng_seed: u64 = 1,
-    prng_draws: u64 = 0,
     dedup: []const u8 = "",
     sessions: []const u8 = "",
     games: []const u8 = "",
@@ -123,9 +122,8 @@ pub fn loadValid(io: Io, allocator: Allocator, dir_path: []const u8) !?Loaded {
 pub fn encodeSnapshot(allocator: Allocator, snapshot: Snapshot) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.print(allocator, "seed {d}\ndraws {d}\nseq {d}\nlogseq {d}\n", .{
+    try out.print(allocator, "seed {d}\nseq {d}\nlogseq {d}\n", .{
         snapshot.prng_seed,
-        snapshot.prng_draws,
         snapshot.gateway_seq,
         snapshot.log_seq,
     });
@@ -147,7 +145,6 @@ pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     var snapshot = Snapshot{};
     var offset: usize = 0;
     snapshot.prng_seed = try parseHeader(bytes, &offset, "seed ");
-    snapshot.prng_draws = try parseHeader(bytes, &offset, "draws ");
     snapshot.gateway_seq = @intCast(try parseHeader(bytes, &offset, "seq "));
     if (std.mem.startsWith(u8, bytes[offset..], "logseq ")) {
         snapshot.log_seq = try parseHeader(bytes, &offset, "logseq ");
