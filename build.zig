@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const qq_api = b.dependency("qq_api", .{ .target = target, .optimize = optimize });
     const deepseek = b.dependency("deepseek", .{ .target = target, .optimize = optimize });
     const bot_content = b.dependency("bot_content", .{ .target = target, .optimize = optimize });
+    const trpg_core = b.dependency("trpg_core", .{ .target = target, .optimize = optimize });
     const qq_bot_app = b.dependency("qq_bot_app", .{ .target = target, .optimize = optimize });
     const repo_check = b.dependency("repo_check", .{ .target = target, .optimize = optimize });
 
@@ -21,6 +22,7 @@ pub fn build(b: *std.Build) void {
         "packages/qq-api",
         "packages/deepseek",
         "packages/bot-content",
+        "packages/trpg-core",
         "internal/repo-check",
     };
 
@@ -40,6 +42,10 @@ pub fn build(b: *std.Build) void {
     addRootTests(b, test_step, "packages/qq-api", "src/root.zig", target, optimize);
     addRootTests(b, test_step, "packages/deepseek", "src/root.zig", target, optimize);
     addRootTests(b, test_step, "packages/bot-content", "src/root.zig", target, optimize);
+    const trpg_core_tests = b.addTest(.{
+        .root_module = trpg_core.module("trpg_core"),
+    });
+    test_step.dependOn(&b.addRunArtifact(trpg_core_tests).step);
     addRootTests(b, test_step, "apps/qq-bot", "src/main.zig", target, optimize);
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
     _ = qq_api;

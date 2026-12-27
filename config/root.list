@@ -7,4 +7,5 @@ apps/qq-bot
 packages/qq-api
 packages/deepseek
 packages/bot-content
+packages/trpg-core
 internal/repo-check

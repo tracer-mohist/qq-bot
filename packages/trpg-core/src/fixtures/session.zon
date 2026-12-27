@@ -1,0 +1,7 @@
+.{
+    .seed = 20261227,
+    .actor_id = "ada",
+    .action = "search the desk",
+    .crisis = "ambush",
+    .check_target = 55,
+}
