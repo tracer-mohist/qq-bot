@@ -83,6 +83,20 @@ pub const Store = struct {
         }
         return out.toOwnedSlice(allocator);
     }
+
+    pub fn load(self: *Store, bytes: []const u8) Allocator.Error!void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 2) continue;
+            if (std.mem.startsWith(u8, line, "L ")) {
+                const rest = line[2..];
+                const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse continue;
+                try self.recordLookup(rest[0..tab], rest[tab + 1 ..]);
+            } else if (std.mem.startsWith(u8, line, "I ")) {
+                try self.recordIntent(line[2..]);
+            }
+        }
+    }
 };
 
 pub fn childCount(path: []const u8) u8 {

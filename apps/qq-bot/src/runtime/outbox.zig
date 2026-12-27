@@ -89,6 +89,84 @@ pub const Outbox = struct {
         try self.items.insert(self.allocator, 0, item);
     }
 
+    pub fn peek(self: *Outbox) ?*Item {
+        if (self.items.items.len == 0) return null;
+        return &self.items.items[0];
+    }
+
+    pub fn encode(self: *Outbox, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "L {d}\n", .{self.last_send_ms});
+        var seqs = self.next_seq.iterator();
+        while (seqs.next()) |entry| {
+            try out.appendSlice(allocator, "S ");
+            try appendEscaped(allocator, &out, entry.key_ptr.*);
+            try out.print(allocator, " {d}\n", .{entry.value_ptr.*});
+        }
+        for (self.items.items) |item| {
+            try out.appendSlice(allocator, "I ");
+            try out.appendSlice(allocator, if (item.target.kind == .c2c) "c2c " else "group ");
+            try out.print(allocator, "{d} ", .{item.msg_seq});
+            try appendEscaped(allocator, &out, item.user_openid_owned);
+            try out.append(allocator, '\t');
+            try appendEscaped(allocator, &out, item.group_openid_owned);
+            try out.append(allocator, '\t');
+            try appendEscaped(allocator, &out, item.message_id_owned);
+            try out.append(allocator, '\t');
+            try appendEscaped(allocator, &out, item.content);
+            try out.append(allocator, '\n');
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn load(self: *Outbox, bytes: []const u8) Allocator.Error!void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 2) continue;
+            if (std.mem.startsWith(u8, line, "L ")) {
+                self.last_send_ms = std.fmt.parseInt(i64, line[2..], 10) catch 0;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "S ")) {
+                const rest = line[2..];
+                const space = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse continue;
+                const msg_id = try unescape(self.allocator, rest[0..space]);
+                errdefer self.allocator.free(msg_id);
+                const seq = std.fmt.parseInt(i32, rest[space + 1 ..], 10) catch 2;
+                try self.next_seq.put(msg_id, seq);
+                continue;
+            }
+            if (!std.mem.startsWith(u8, line, "I ")) continue;
+            var fields = std.mem.splitScalar(u8, line[2..], '\t');
+            const head = fields.next() orelse continue;
+            const group = try unescape(self.allocator, fields.next() orelse "");
+            errdefer self.allocator.free(group);
+            const msg_id = try unescape(self.allocator, fields.next() orelse "");
+            errdefer self.allocator.free(msg_id);
+            const content = try unescape(self.allocator, fields.rest());
+            errdefer self.allocator.free(content);
+            var head_parts = std.mem.splitScalar(u8, head, ' ');
+            const kind_name = head_parts.next() orelse continue;
+            const seq = std.fmt.parseInt(i32, head_parts.next() orelse "1", 10) catch 1;
+            const user = try unescape(self.allocator, head_parts.rest());
+            errdefer self.allocator.free(user);
+            try self.items.append(self.allocator, .{
+                .target = .{
+                    .kind = if (std.mem.eql(u8, kind_name, "group")) .group else .c2c,
+                    .user_openid = user,
+                    .group_openid = group,
+                    .message_id = msg_id,
+                },
+                .user_openid_owned = user,
+                .group_openid_owned = group,
+                .message_id_owned = msg_id,
+                .content = content,
+                .msg_seq = seq,
+            });
+        }
+    }
+
     fn takeSeq(self: *Outbox, msg_id: []const u8) Allocator.Error!i32 {
         if (self.next_seq.getPtr(msg_id)) |seq| {
             const current = seq.*;
@@ -99,6 +177,32 @@ pub const Outbox = struct {
         return 1;
     }
 };
+
+fn appendEscaped(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    for (text) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+fn unescape(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 1;
+            try out.append(allocator, if (text[i] == 'n') '\n' else if (text[i] == 't') '\t' else text[i]);
+        } else {
+            try out.append(allocator, text[i]);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 pub fn freeItem(allocator: Allocator, item: Item) void {
     allocator.free(item.user_openid_owned);
@@ -149,4 +253,18 @@ test "rate limit waits for the interval" {
     try box.enqueue(.{ .kind = .c2c, .user_openid = "u1", .message_id = "m2" }, "again");
     try std.testing.expect(!box.ready(1200));
     try std.testing.expect(box.ready(1500));
+}
+
+test "outbox snapshot restores pending seq" {
+    var box = Outbox.init(std.testing.allocator, 8, 0);
+    defer box.deinit();
+    try box.enqueue(.{ .kind = .c2c, .user_openid = "u1", .message_id = "m1" }, "hello");
+    const encoded = try box.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Outbox.init(std.testing.allocator, 8, 0);
+    defer restored.deinit();
+    try restored.load(encoded);
+    try std.testing.expectEqual(@as(usize, 1), restored.items.items.len);
+    try std.testing.expectEqual(@as(i32, 1), restored.items.items[0].msg_seq);
+    try std.testing.expectEqualStrings("hello", restored.items.items[0].content);
 }

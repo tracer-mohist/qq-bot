@@ -148,6 +148,35 @@ pub const SessionStore = struct {
         _ = try session.tree.append(.gm, "", .assistant, text, false);
     }
 
+    pub fn encodeChannels(self: *SessionStore, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var it = self.sessions.iterator();
+        while (it.next()) |entry| {
+            const session = entry.value_ptr.*;
+            const game_id = session.active_game_id orelse continue;
+            try appendEscaped(allocator, &out, session.key);
+            try out.append(allocator, '\t');
+            try appendEscaped(allocator, &out, game_id);
+            try out.append(allocator, '\n');
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn loadChannels(self: *SessionStore, bytes: []const u8) Allocator.Error!void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            const key = try unescape(self.allocator, line[0..tab]);
+            defer self.allocator.free(key);
+            const game_id = try unescape(self.allocator, line[tab + 1 ..]);
+            defer self.allocator.free(game_id);
+            const session = try self.open(key);
+            try self.recordActiveGame(session, game_id);
+        }
+    }
+
     pub fn encodeHistory(self: *SessionStore, allocator: Allocator) Allocator.Error![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);

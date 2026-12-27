@@ -13,6 +13,8 @@ pub const Record = struct {
     payload: []u8,
 };
 
+pub const Error = error{CorruptLog} || Allocator.Error;
+
 pub const Log = struct {
     allocator: Allocator,
     io: Io,
@@ -22,13 +24,16 @@ pub const Log = struct {
     records_in_segment: u32 = 0,
     segment_limit: u32,
 
-    pub fn open(allocator: Allocator, io: Io, dir_path: []const u8, segment_limit: u32) Allocator.Error!Log {
-        return .{
+    pub fn open(allocator: Allocator, io: Io, dir_path: []const u8, segment_limit: u32) !Log {
+        var log = Log{
             .allocator = allocator,
             .io = io,
             .dir_path = try allocator.dupe(u8, dir_path),
             .segment_limit = if (segment_limit == 0) 256 else segment_limit,
         };
+        errdefer log.deinit();
+        try log.recover();
+        return log;
     }
 
     pub fn deinit(self: *Log) void {
@@ -67,6 +72,18 @@ pub const Log = struct {
     }
 
     pub fn replay(self: *Log, allocator: Allocator, comptime kind: []const u8, visitor: anytype) !void {
+        const Filter = struct {
+            inner: @TypeOf(visitor),
+            pub fn visit(filter: *@This(), rec_kind: []const u8, payload: []const u8) !void {
+                if (!std.mem.eql(u8, rec_kind, kind)) return;
+                try filter.inner.visit(payload);
+            }
+        };
+        var filter = Filter{ .inner = visitor };
+        try self.replayAfter(allocator, 0, &filter);
+    }
+
+    pub fn replayAfter(self: *Log, allocator: Allocator, after_seq: u64, visitor: anytype) !void {
         var cwd = Io.Dir.cwd();
         var dir = cwd.openDir(self.io, self.dir_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -85,18 +102,88 @@ pub const Log = struct {
             var lines = std.mem.splitScalar(u8, bytes, '\n');
             while (lines.next()) |line| {
                 if (line.len == 0) continue;
-                const first = std.mem.indexOfScalar(u8, line, '|') orelse continue;
-                const second = std.mem.indexOfScalarPos(u8, line, first + 1, '|') orelse continue;
-                const last = std.mem.lastIndexOfScalar(u8, line, '|') orelse continue;
-                if (last <= second) continue;
-                const rec_kind = line[first + 1 .. second];
-                const payload = line[second + 1 .. last];
-                if (!std.mem.eql(u8, rec_kind, kind)) continue;
-                try visitor.visit(payload);
+                const parsed = parseLine(line) orelse return error.CorruptLog;
+                if (parsed.seq <= after_seq) continue;
+                try visitor.visit(parsed.kind, parsed.payload);
             }
         }
     }
+
+    fn recover(self: *Log) !void {
+        var cwd = Io.Dir.cwd();
+        var dir = cwd.openDir(self.io, self.dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        defer dir.close(self.io);
+
+        var max_seq: u64 = 0;
+        var last_segment: u32 = 1;
+        var last_count: u32 = 0;
+        var segment: u32 = 1;
+        while (true) : (segment += 1) {
+            const name = try std.fmt.allocPrint(self.allocator, "seg-{d:0>4}.log", .{segment});
+            defer self.allocator.free(name);
+            const bytes = dir.readFileAlloc(self.io, name, self.allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => break,
+                else => |e| return e,
+            };
+            defer self.allocator.free(bytes);
+            const recovered = try recoverSegment(self.io, dir, name, bytes);
+            var lines = std.mem.splitScalar(u8, recovered.bytes, '\n');
+            var count: u32 = 0;
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const parsed = parseLine(line) orelse return error.CorruptLog;
+                if (parsed.seq > max_seq) max_seq = parsed.seq;
+                count += 1;
+            }
+            last_segment = segment;
+            last_count = count;
+            if (recovered.owned) self.allocator.free(recovered.bytes);
+        }
+        if (max_seq > 0) {
+            self.next_seq = max_seq + 1;
+            self.segment = last_segment;
+            self.records_in_segment = last_count;
+        }
+    }
 };
+
+const Parsed = struct {
+    seq: u64,
+    kind: []const u8,
+    payload: []const u8,
+};
+
+fn parseLine(line: []const u8) ?Parsed {
+    const first = std.mem.indexOfScalar(u8, line, '|') orelse return null;
+    const second = std.mem.indexOfScalarPos(u8, line, first + 1, '|') orelse return null;
+    const last = std.mem.lastIndexOfScalar(u8, line, '|') orelse return null;
+    if (last <= second) return null;
+    const seq = std.fmt.parseInt(u64, line[0..first], 10) catch return null;
+    const kind = line[first + 1 .. second];
+    const payload = line[second + 1 .. last];
+    const crc = std.fmt.parseInt(u32, line[last + 1 ..], 16) catch return null;
+    if (crc32(kind, payload) != crc) return null;
+    return .{ .seq = seq, .kind = kind, .payload = payload };
+}
+
+const Recovered = struct {
+    bytes: []const u8,
+    owned: bool,
+};
+
+fn recoverSegment(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !Recovered {
+    if (bytes.len == 0 or bytes[bytes.len - 1] == '\n') return .{ .bytes = bytes, .owned = false };
+    const cut = std.mem.lastIndexOfScalar(u8, bytes, '\n');
+    const keep: usize = if (cut) |idx| idx + 1 else 0;
+    const file = try dir.openFile(io, name, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setLength(io, keep);
+    try file.sync(io);
+    return .{ .bytes = bytes[0..keep], .owned = false };
+}
 
 pub fn crc32(kind: []const u8, payload: []const u8) u32 {
     var hasher = std.hash.Crc32.init();
@@ -117,4 +204,54 @@ test "segmented log appends monotonic records" {
     try std.testing.expectEqual(@as(u64, 2), try log.append("event", "b"));
     try std.testing.expectEqual(@as(u64, 3), try log.append("event", "c"));
     try std.testing.expectEqual(@as(u32, 2), log.segment);
+}
+
+test "reopen restores the next sequence" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    {
+        var log = try Log.open(std.testing.allocator, io, dir_path, 8);
+        defer log.deinit();
+        _ = try log.append("event", "a");
+        _ = try log.append("event", "b");
+    }
+    var log = try Log.open(std.testing.allocator, io, dir_path, 8);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 3), try log.append("event", "c"));
+}
+
+test "truncated log tail is recovered" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    {
+        var log = try Log.open(std.testing.allocator, io, dir_path, 8);
+        defer log.deinit();
+        _ = try log.append("commit", "m1");
+    }
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/seg-0001.log", .{dir_path});
+    defer std.testing.allocator.free(path);
+    const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    const end = try file.length(io);
+    try file.writePositionalAll(io, "9|commit|torn", end);
+    var log = try Log.open(std.testing.allocator, io, dir_path, 8);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 2), log.next_seq);
+    const Count = struct {
+        n: u32 = 0,
+        pub fn visit(self: *@This(), kind: []const u8, payload: []const u8) !void {
+            _ = kind;
+            _ = payload;
+            self.n += 1;
+        }
+    };
+    var count = Count{};
+    try log.replayAfter(std.testing.allocator, 0, &count);
+    try std.testing.expectEqual(@as(u32, 1), count.n);
 }

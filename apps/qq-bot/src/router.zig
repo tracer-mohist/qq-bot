@@ -59,6 +59,7 @@ pub fn handle(ctx: *Context, message: ports.InboundMessage) ![]u8 {
     }
     if (ctx.games.getByChannel(key, conv.active_game_id)) |game| {
         if (!game.paused and game.phase == .action_collection) {
+            try ctx.games.rememberMessage(game, message.message_id);
             return collectAction(ctx, conv, game, message, text);
         }
     }
@@ -257,10 +258,14 @@ fn collectAction(
 }
 
 fn expireIfNeeded(ctx: *Context, conv: *session_mod.Session, key: []const u8) !void {
-    const game = ctx.games.getByChannel(key, conv.active_game_id) orelse return;
-    if (!aggregate.Store.timeoutDue(game, ctx.clock)) return;
-    const reply = try finishRound(ctx, conv, game);
+    const reply = try finishTimeout(ctx, conv, key) orelse return;
     ctx.allocator.free(reply);
+}
+
+pub fn finishTimeout(ctx: *Context, conv: *session_mod.Session, key: []const u8) !?[]u8 {
+    const game = ctx.games.getByChannel(key, conv.active_game_id) orelse return null;
+    if (!aggregate.Store.timeoutDue(game, ctx.clock)) return null;
+    return try finishRound(ctx, conv, game);
 }
 
 fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game) ![]u8 {

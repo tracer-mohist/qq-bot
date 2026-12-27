@@ -45,6 +45,7 @@ pub const Game = struct {
     recorded_roll: u32 = 0,
     model_calls: u8 = 0,
     round_id: u32 = 0,
+    last_message_id: []u8,
 
     pub fn deinit(self: *Game, allocator: Allocator) void {
         allocator.free(self.key);
@@ -54,6 +55,7 @@ pub const Game = struct {
         allocator.free(self.host_id);
         allocator.free(self.last_resolution);
         allocator.free(self.recorded_narration);
+        allocator.free(self.last_message_id);
         for (self.players.items) |player| allocator.free(player.id);
         self.players.deinit(allocator);
         for (self.actions.items) |action| {
@@ -69,6 +71,7 @@ pub const Store = struct {
     allocator: Allocator,
     games: std.StringHashMap(*Game),
     prng: std.Random.DefaultPrng,
+    prng_draws: u64 = 0,
     next_game: u32 = 1,
     action_timeout_ms: u32,
     action_char_limit: u32,
@@ -133,6 +136,7 @@ pub const Store = struct {
             .host_id = try self.allocator.dupe(u8, host_id),
             .last_resolution = try self.allocator.dupe(u8, ""),
             .recorded_narration = try self.allocator.dupe(u8, ""),
+            .last_message_id = try self.allocator.dupe(u8, ""),
             .phase = .lobby,
         };
         try game.players.append(self.allocator, .{ .id = try self.allocator.dupe(u8, host_id) });
@@ -212,7 +216,7 @@ pub const Store = struct {
 
     pub fn resolve(self: *Store, game: *Game, engines: ports.Engines) Allocator.Error!void {
         game.phase = .resolution;
-        const roll_value = 1 + (self.prng.next() % 100);
+        const roll_value = 1 + (self.draw() % 100);
         game.recorded_roll = @intCast(roll_value);
         const roll = try std.fmt.allocPrint(self.allocator, "1d100={d}", .{roll_value});
         defer self.allocator.free(roll);
@@ -326,6 +330,166 @@ pub const Store = struct {
         return true;
     }
 
+    pub fn draw(self: *Store) u64 {
+        self.prng_draws += 1;
+        return self.prng.next();
+    }
+
+    pub fn rememberMessage(self: *Store, game: *Game, message_id: []const u8) Allocator.Error!void {
+        self.allocator.free(game.last_message_id);
+        game.last_message_id = try self.allocator.dupe(u8, message_id);
+    }
+
+    pub fn encode(self: *Store, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "P {d} {d} {d} {d} {d} {d}\n", .{
+            self.prng.s[0],
+            self.prng.s[1],
+            self.prng.s[2],
+            self.prng.s[3],
+            self.prng_draws,
+            self.next_game,
+        });
+        var it = self.games.iterator();
+        while (it.next()) |entry| {
+            const game = entry.value_ptr.*;
+            try out.appendSlice(allocator, "G ");
+            try appendField(allocator, &out, game.key);
+            try appendField(allocator, &out, game.channel_key);
+            try appendField(allocator, &out, game.scenario_id);
+            try appendField(allocator, &out, game.scene_id);
+            try appendField(allocator, &out, game.host_id);
+            try out.print(allocator, "{s} {d} {d} {d} {d} {d} {d}\t", .{
+                @tagName(game.phase),
+                @intFromBool(game.paused),
+                game.deadline_ms,
+                @intFromBool(game.committed),
+                game.recorded_roll,
+                game.model_calls,
+                game.round_id,
+            });
+            try appendField(allocator, &out, game.last_resolution);
+            try appendField(allocator, &out, game.recorded_narration);
+            try appendEscaped(allocator, &out, game.last_message_id);
+            try out.append(allocator, '\n');
+            for (game.players.items) |player| {
+                try out.appendSlice(allocator, "Y ");
+                try appendField(allocator, &out, game.key);
+                try appendField(allocator, &out, player.id);
+                try out.print(allocator, "{d}\n", .{@intFromBool(player.departed)});
+            }
+            for (game.actions.items) |action| {
+                try out.appendSlice(allocator, "A ");
+                try appendField(allocator, &out, game.key);
+                try appendField(allocator, &out, action.player_id);
+                try appendEscaped(allocator, &out, action.text);
+                try out.append(allocator, '\n');
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn load(self: *Store, bytes: []const u8) Allocator.Error!void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 2) continue;
+            if (std.mem.startsWith(u8, line, "P ")) {
+                var parts = std.mem.splitScalar(u8, line[2..], ' ');
+                self.prng.s[0] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng.s[1] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.prng_draws = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+                self.next_game = std.fmt.parseInt(u32, parts.next() orelse "1", 10) catch 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "G ")) {
+                try self.loadGame(line[2..]);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "Y ")) {
+                var fields = std.mem.splitScalar(u8, line[2..], '\t');
+                const game_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(game_id);
+                const player_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(player_id);
+                const departed = std.mem.eql(u8, fields.next() orelse "0", "1");
+                const game = self.games.get(game_id) orelse continue;
+                if (findPlayer(game, player_id) == null) {
+                    try game.players.append(self.allocator, .{
+                        .id = try self.allocator.dupe(u8, player_id),
+                        .departed = departed,
+                    });
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "A ")) {
+                var fields = std.mem.splitScalar(u8, line[2..], '\t');
+                const game_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(game_id);
+                const player_id = try unescape(self.allocator, fields.next() orelse continue);
+                defer self.allocator.free(player_id);
+                const text = try unescape(self.allocator, fields.rest());
+                defer self.allocator.free(text);
+                const game = self.games.get(game_id) orelse continue;
+                try game.actions.append(self.allocator, .{
+                    .player_id = try self.allocator.dupe(u8, player_id),
+                    .text = try self.allocator.dupe(u8, text),
+                });
+            }
+        }
+    }
+
+    fn loadGame(self: *Store, line: []const u8) Allocator.Error!void {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const key = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(key);
+        const channel = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(channel);
+        const scenario = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(scenario);
+        const scene = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(scene);
+        const host = try unescape(self.allocator, fields.next() orelse return);
+        errdefer self.allocator.free(host);
+        const meta = fields.next() orelse return;
+        const resolution = try unescape(self.allocator, fields.next() orelse "");
+        errdefer self.allocator.free(resolution);
+        const narration = try unescape(self.allocator, fields.next() orelse "");
+        errdefer self.allocator.free(narration);
+        const last_message = try unescape(self.allocator, fields.rest());
+        errdefer self.allocator.free(last_message);
+        var parts = std.mem.splitScalar(u8, meta, ' ');
+        const phase = std.meta.stringToEnum(Phase, parts.next() orelse "lobby") orelse .lobby;
+        const paused = std.mem.eql(u8, parts.next() orelse "0", "1");
+        const deadline = std.fmt.parseInt(i64, parts.next() orelse "0", 10) catch 0;
+        const committed = std.mem.eql(u8, parts.next() orelse "0", "1");
+        const roll = std.fmt.parseInt(u32, parts.next() orelse "0", 10) catch 0;
+        const model_calls = std.fmt.parseInt(u8, parts.next() orelse "0", 10) catch 0;
+        const round_id = std.fmt.parseInt(u32, parts.next() orelse "0", 10) catch 0;
+        const game = try self.allocator.create(Game);
+        errdefer self.allocator.destroy(game);
+        game.* = .{
+            .key = key,
+            .channel_key = channel,
+            .scenario_id = scenario,
+            .scene_id = scene,
+            .host_id = host,
+            .phase = phase,
+            .paused = paused,
+            .deadline_ms = deadline,
+            .committed = committed,
+            .last_resolution = resolution,
+            .recorded_narration = narration,
+            .recorded_roll = roll,
+            .model_calls = model_calls,
+            .round_id = round_id,
+            .last_message_id = last_message,
+        };
+        try self.games.put(game.key, game);
+    }
+
     fn transferHostToNext(self: *Store, game: *Game) void {
         for (game.players.items) |player| {
             if (!player.departed) {
@@ -337,6 +501,37 @@ pub const Store = struct {
         }
     }
 };
+
+fn appendField(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    try appendEscaped(allocator, out, text);
+    try out.append(allocator, '\t');
+}
+
+fn appendEscaped(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    for (text) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+fn unescape(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 1;
+            try out.append(allocator, if (text[i] == 'n') '\n' else if (text[i] == 't') '\t' else text[i]);
+        } else {
+            try out.append(allocator, text[i]);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 fn findPlayer(game: *Game, player_id: []const u8) ?*Player {
     for (game.players.items) |*player| {
@@ -400,4 +595,24 @@ test "host transfer and departure" {
     try std.testing.expectEqualStrings("p2", game.host_id);
     store.depart(game, "p2");
     try std.testing.expectEqualStrings("host", game.host_id);
+}
+
+test "recorded roll survives snapshot restore" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(store.begin(game, clock.clock()));
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    var mock: @import("engine.zig").Mock = .{};
+    try store.resolve(game, mock.engines());
+    const roll = game.recorded_roll;
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
+    defer restored.deinit();
+    try restored.load(encoded);
+    const loaded = restored.get(game.key).?;
+    try std.testing.expectEqual(roll, loaded.recorded_roll);
+    try std.testing.expectEqual(store.prng_draws, restored.prng_draws);
 }

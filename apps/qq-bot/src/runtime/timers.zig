@@ -69,6 +69,50 @@ pub const Scheduler = struct {
         return self.timers.items[index];
     }
 
+    pub fn encode(self: *Scheduler, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "N {d}\n", .{self.next_id});
+        for (self.timers.items) |timer| {
+            try out.print(allocator, "T {d} {d} {d} {d} {d} {s}\n", .{
+                timer.id,
+                timer.fire_at_ms,
+                timer.generation,
+                timer.round_id,
+                @intFromBool(timer.fired),
+                timer.host_key,
+            });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn load(self: *Scheduler, bytes: []const u8) Allocator.Error!void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 2) continue;
+            if (std.mem.startsWith(u8, line, "N ")) {
+                self.next_id = std.fmt.parseInt(u64, line[2..], 10) catch self.next_id;
+                continue;
+            }
+            if (!std.mem.startsWith(u8, line, "T ")) continue;
+            var parts = std.mem.splitScalar(u8, line[2..], ' ');
+            const id = std.fmt.parseInt(u64, parts.next() orelse continue, 10) catch continue;
+            const fire_at = std.fmt.parseInt(i64, parts.next() orelse continue, 10) catch continue;
+            const generation = std.fmt.parseInt(u32, parts.next() orelse continue, 10) catch continue;
+            const round_id = std.fmt.parseInt(u32, parts.next() orelse continue, 10) catch continue;
+            const fired = std.mem.eql(u8, parts.next() orelse "0", "1");
+            const host_key = parts.rest();
+            try self.timers.append(self.allocator, .{
+                .id = id,
+                .host_key = try self.allocator.dupe(u8, host_key),
+                .fire_at_ms = fire_at,
+                .generation = generation,
+                .round_id = round_id,
+                .fired = fired,
+            });
+        }
+    }
+
     pub fn acceptFire(self: *Scheduler, id: u64, generation: u32) bool {
         for (self.timers.items) |*timer| {
             if (timer.id != id) continue;
@@ -89,4 +133,18 @@ test "stale timer generation is ignored" {
     try std.testing.expect(!scheduler.acceptFire(id, 1));
     try std.testing.expect(scheduler.due(20) != null);
     try std.testing.expect(scheduler.due(20) == null);
+}
+
+test "restored timer keeps generation and fired state" {
+    var scheduler = Scheduler.init(std.testing.allocator);
+    defer scheduler.deinit();
+    const id = try scheduler.arm("group:g1", 10, 1);
+    _ = try scheduler.arm("group:g1", 20, 1);
+    const encoded = try scheduler.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Scheduler.init(std.testing.allocator);
+    defer restored.deinit();
+    try restored.load(encoded);
+    try std.testing.expect(!restored.acceptFire(id, 1));
+    try std.testing.expect(restored.due(20) != null);
 }
