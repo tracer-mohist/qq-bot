@@ -20,6 +20,7 @@ pub const InboundMessage = struct {
     member_openid: []const u8 = "",
     event_id: []const u8 = "",
     msg_idx: []const u8 = "",
+    inbound_msg_seq: ?i32 = null,
     sequence: ?i64 = null,
 };
 

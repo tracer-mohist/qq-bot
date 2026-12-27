@@ -134,6 +134,7 @@ pub fn inboundFromEvent(parsed: *const qq_api.ParsedEvent) ?ports.InboundMessage
             .user_openid = conv.id,
             .event_id = parsed.event_id orelse "",
             .msg_idx = msg_idx,
+            .inbound_msg_seq = parsed.inboundMsgSeq(),
             .sequence = parsed.sequence,
         },
         .group_at_message_create => |message| .{
@@ -144,6 +145,7 @@ pub fn inboundFromEvent(parsed: *const qq_api.ParsedEvent) ?ports.InboundMessage
             .member_openid = message.author.member_openid orelse "",
             .event_id = parsed.event_id orelse "",
             .msg_idx = msg_idx,
+            .inbound_msg_seq = parsed.inboundMsgSeq(),
             .sequence = parsed.sequence,
         },
         else => null,

@@ -39,6 +39,68 @@ test "qq-api group fixture stays on the group conversation key" {
     try std.testing.expect(!std.mem.eql(u8, message.group_openid, message.member_openid));
 }
 
+test "duplicate inbound after restart does not re-call the model" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var first = try qq_bot.app.App.initOffline(std.testing.allocator, io, .{
+        .data_dir = dir_path,
+        .outbox_min_interval_ms = 0,
+    });
+    const message = qq_bot.ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-int-dup",
+        .content = "hello",
+        .user_openid = "u-int",
+        .event_id = "e-int-dup",
+        .msg_idx = "idx-int",
+        .inbound_msg_seq = 2,
+    };
+    try first.handleAndReply(message);
+    try std.testing.expectEqual(@as(u32, 1), first.mock_model.calls);
+    first.deinit();
+
+    var second = try qq_bot.app.App.initOffline(std.testing.allocator, io, .{
+        .data_dir = dir_path,
+        .outbox_min_interval_ms = 0,
+    });
+    defer second.deinit();
+    try second.handleAndReply(message);
+    try std.testing.expectEqual(@as(u32, 0), second.mock_model.calls);
+    try std.testing.expectEqual(@as(usize, 0), second.mock_qq.sends.items.len);
+}
+
+test "crash before send recovers with the same msg_seq" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var first = try qq_bot.app.App.initOffline(std.testing.allocator, io, .{
+        .data_dir = dir_path,
+        .outbox_min_interval_ms = 0,
+    });
+    first.crash_point = .after_commit_before_send;
+    try std.testing.expectError(error.SimulatedCrash, first.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-int-seq",
+        .content = "/help",
+        .user_openid = "u-int",
+        .event_id = "e-int-seq",
+    }));
+    first.deinit();
+
+    var second = try qq_bot.app.App.initOffline(std.testing.allocator, io, .{
+        .data_dir = dir_path,
+        .outbox_min_interval_ms = 0,
+    });
+    defer second.deinit();
+    try std.testing.expect(second.mock_qq.sends.items.len >= 1);
+    try std.testing.expectEqual(@as(i32, 1), second.mock_qq.sends.items[0].msg_seq);
+}
+
 test "C2C and group keys stay isolated for the same looking id" {
     const c2c = try qq_bot.session.SessionStore.conversationKey(std.testing.allocator, .{
         .kind = .c2c,

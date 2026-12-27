@@ -14,7 +14,6 @@ const live = @import("live.zig");
 const trpg = @import("trpg/engine.zig");
 const aggregate = @import("trpg/aggregate.zig");
 const qq_api = @import("qq_api");
-const events = @import("runtime/events.zig");
 const dedup_mod = @import("runtime/dedup.zig");
 const outbox_mod = @import("runtime/outbox.zig");
 const persist = @import("runtime/persist.zig");
@@ -29,6 +28,7 @@ pub const CrashPoint = enum {
     none,
     after_intent,
     after_commit_before_send,
+    after_send_before_ack,
 };
 
 pub const MockQq = struct {
@@ -285,8 +285,9 @@ pub const App = struct {
 
     pub fn handleAndReply(self: *App, message: ports.InboundMessage) !void {
         self.ensureBound();
-        const event = events.fromMessage(message);
-        if (self.dedup.lookup(&event.keys)) |outcome| {
+        var seq_buf: [32]u8 = undefined;
+        const keys = dedupKeys(message, &seq_buf);
+        if (self.dedup.lookup(&keys)) |outcome| {
             if (!outcome.acked) try self.sendStored(message, outcome.reply, outcome.msg_seq);
             return;
         }
@@ -302,11 +303,11 @@ pub const App = struct {
         const reply = router.handle(&self.ctx, message) catch {
             const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
             defer self.allocator.free(fallback);
-            try self.commitAndSend(message, event.keys, fallback);
+            try self.commitAndSend(message, keys, fallback);
             return;
         };
         defer self.allocator.free(reply);
-        try self.commitAndSend(message, event.keys, reply);
+        try self.commitAndSend(message, keys, reply);
         try self.drainTimers();
         if (message.sequence) |seq| self.committed_seq = seq;
         if (self.gateway) |gateway| {
@@ -318,13 +319,14 @@ pub const App = struct {
         try self.persistNow();
     }
 
-    fn commitAndSend(self: *App, message: ports.InboundMessage, keys: [3][]const u8, reply: []const u8) !void {
+    fn commitAndSend(self: *App, message: ports.InboundMessage, keys: [4][]const u8, reply: []const u8) !void {
         try self.dedup.record(&keys, reply);
         try self.recordIntent("qq", message.message_id);
-        const commit_payload = try std.fmt.allocPrint(self.allocator, "{s}\t{s}\t{s}\t{s}", .{
+        const commit_payload = try std.fmt.allocPrint(self.allocator, "{s}\t{s}\t{s}\t{s}\t{s}", .{
             keys[0],
             keys[1],
             keys[2],
+            keys[3],
             reply,
         });
         defer self.allocator.free(commit_payload);
@@ -365,10 +367,12 @@ pub const App = struct {
             if (!self.outbox.ready(now)) break;
             const item = self.outbox.peek().?;
             try self.qqPort().reply(item.target, item.content, item.msg_seq);
-            const sent = self.outbox.pop().?;
-            outbox_mod.freeItem(self.allocator, sent);
             self.outbox.markSent(now);
             try self.persistNow();
+            if (self.crash_point == .after_send_before_ack) return error.SimulatedCrash;
+            const sent = self.outbox.pop().?;
+            self.dedup.markAcked(&.{sent.message_id_owned});
+            outbox_mod.freeItem(self.allocator, sent);
         }
     }
 
@@ -444,6 +448,7 @@ pub const App = struct {
             defer self.allocator.free(loaded.bytes);
             snapshot_seq = loaded.snapshot.log_seq;
             if (loaded.snapshot.sessions.len > 0) try self.sessions.load(loaded.snapshot.sessions);
+            if (loaded.snapshot.history.len > 0 and loaded.snapshot.sessions.len == 0) try self.sessions.load(loaded.snapshot.history);
             if (loaded.snapshot.channels.len > 0) try self.sessions.loadChannels(loaded.snapshot.channels);
             if (loaded.snapshot.games.len > 0) try self.games.load(loaded.snapshot.games);
             if (loaded.snapshot.dedup.len > 0) try self.dedup.load(loaded.snapshot.dedup);
@@ -499,10 +504,19 @@ fn replayCommit(app: *App, payload: []const u8) !void {
     const event_id = parts.next() orelse return;
     const msg_id = parts.next() orelse payload;
     const msg_idx = parts.next() orelse "";
+    const seq_key = parts.next() orelse "";
     const reply = parts.rest();
-    const keys = [_][]const u8{ event_id, msg_id, msg_idx };
+    const keys = [_][]const u8{ event_id, msg_id, msg_idx, seq_key };
     if (app.dedup.lookup(&keys) != null) return;
     try app.dedup.record(&keys, if (reply.len > 0) reply else "");
+}
+
+fn dedupKeys(message: ports.InboundMessage, seq_buf: *[32]u8) [4][]const u8 {
+    var keys = [_][]const u8{ message.event_id, message.message_id, message.msg_idx, "" };
+    if (message.inbound_msg_seq) |seq| {
+        keys[3] = std.fmt.bufPrint(seq_buf, "seq:{d}", .{seq}) catch "";
+    }
+    return keys;
 }
 
 fn rememberIntent(app: *App, payload: []const u8) !void {
@@ -678,6 +692,38 @@ test "crash before send retries the same msg_seq" {
     defer app.deinit();
     try std.testing.expect(app.mock_qq.sends.items.len >= 1);
     try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
+}
+
+test "crash after send retries the same msg_seq" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const message = ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-ack",
+        .content = "/help",
+        .user_openid = "u1",
+        .event_id = "e-ack",
+        .inbound_msg_seq = 4,
+    };
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        app.crash_point = .after_send_before_ack;
+        try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(message));
+        try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
+        try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
+        try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
+        app.deinit();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.mock_qq.sends.items.len >= 1);
+    try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
+    try app.handleAndReply(message);
+    try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
 }
 
 test "truncated segmented log still restores committed chat" {
