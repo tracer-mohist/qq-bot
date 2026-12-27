@@ -1,0 +1,650 @@
+//! QQ Bot WebSocket gateway transport.
+//!
+//! Primary event path: GET /gateway, Identify, Heartbeat, Resume.
+//! Webhook remains a separate optional transport in webhook.zig.
+
+const std = @import("std");
+const token = @import("token.zig");
+const event = @import("event.zig");
+
+const log = std.log.scoped(.qq_api_gateway);
+
+pub const intent_group_and_c2c: u32 = 1 << 25;
+pub const default_shard = [2]u32{ 0, 1 };
+
+pub const Handler = *const fn (ctx: ?*anyopaque, parsed: *event.ParsedEvent) void;
+
+pub const Hello = struct {
+    heartbeat_interval: u32,
+};
+
+pub const Ready = struct {
+    session_id: []const u8,
+};
+
+pub const Options = struct {
+    intents: u32 = intent_group_and_c2c,
+    shard: [2]u32 = default_shard,
+    handler: ?Handler = null,
+    handler_ctx: ?*anyopaque = null,
+    max_reconnects: u32 = 8,
+};
+
+pub const Gateway = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    http: *std.http.Client,
+    tokens: *token.Manager,
+    api_base: []const u8,
+    options: Options,
+    session_id: ?[]u8 = null,
+    last_seq: ?i64 = null,
+    heartbeat_interval_ms: u32 = 45000,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    write_mutex: std.Io.Mutex = .init,
+    socket: ?*Socket = null,
+
+    pub fn deinit(self: *Gateway) void {
+        self.stop();
+        if (self.session_id) |id| self.allocator.free(id);
+        self.session_id = null;
+    }
+
+    pub fn stop(self: *Gateway) void {
+        self.stop_flag.store(true, .release);
+        if (self.socket) |sock| sock.close();
+    }
+
+    pub fn run(self: *Gateway) !void {
+        var attempt: u32 = 0;
+        while (!self.stop_flag.load(.acquire) and attempt <= self.options.max_reconnects) : (attempt += 1) {
+            self.runOnce() catch |err| {
+                log.warn("gateway session ended: {s}", .{@errorName(err)});
+                if (self.stop_flag.load(.acquire)) return;
+                try backoff(self.io, attempt);
+                continue;
+            };
+            return;
+        }
+        return error.ReconnectLimit;
+    }
+
+    fn runOnce(self: *Gateway) !void {
+        const url = try fetchGatewayUrl(self.allocator, self.http, self.tokens, self.api_base);
+        defer self.allocator.free(url);
+        log.info("connecting gateway", .{});
+
+        const sock = try Socket.connect(self.allocator, self.io, url);
+        self.socket = sock;
+        defer {
+            sock.close();
+            self.allocator.destroy(sock);
+            self.socket = null;
+        }
+
+        const hello_text = try sock.readText(self.allocator);
+        defer self.allocator.free(hello_text);
+        const hello = try parseHello(self.allocator, hello_text);
+        self.heartbeat_interval_ms = hello.heartbeat_interval;
+
+        const access = try self.tokens.get();
+        if (self.session_id) |sid| {
+            const resume_payload = try encodeResume(self.allocator, access, sid, self.last_seq);
+            defer self.allocator.free(resume_payload);
+            try self.writeText(sock, resume_payload);
+        } else {
+            const identify = try encodeIdentify(self.allocator, access, self.options.intents, self.options.shard);
+            defer self.allocator.free(identify);
+            try self.writeText(sock, identify);
+        }
+
+        var hb_state = HeartbeatState{ .gateway = self, .socket = sock };
+        const hb_thread = try std.Thread.spawn(.{}, heartbeatLoop, .{&hb_state});
+        defer {
+            hb_state.stop.store(true, .release);
+            hb_thread.join();
+        }
+
+        while (!self.stop_flag.load(.acquire)) {
+            const text = sock.readText(self.allocator) catch |err| switch (err) {
+                error.ConnectionClose, error.EndOfStream => return error.Disconnected,
+                else => |e| return e,
+            };
+            defer self.allocator.free(text);
+            try self.handlePayload(sock, text);
+        }
+    }
+
+    fn writeText(self: *Gateway, sock: *Socket, text: []const u8) !void {
+        try self.write_mutex.lock(self.io);
+        defer self.write_mutex.unlock(self.io);
+        try sock.writeText(self.io, text);
+    }
+
+    fn handlePayload(self: *Gateway, sock: *Socket, bytes: []const u8) !void {
+        var parsed = try event.parsePayload(self.allocator, bytes);
+        defer parsed.deinit();
+        if (parsed.payload.s) |seq| self.last_seq = seq;
+
+        const op: event.Opcode = @fromBackingInt(@intCast(parsed.payload.op));
+        switch (op) {
+            .heartbeat_ack => {},
+            .heartbeat => {
+                const beat = try encodeHeartbeat(self.allocator, self.last_seq);
+                defer self.allocator.free(beat);
+                try self.writeText(sock, beat);
+            },
+            .reconnect => return error.ReconnectRequested,
+            .invalid_session => {
+                const resumable = switch (parsed.payload.d) {
+                    .bool => |v| v,
+                    else => false,
+                };
+                if (!resumable) {
+                    if (self.session_id) |id| self.allocator.free(id);
+                    self.session_id = null;
+                    self.last_seq = null;
+                }
+                return error.InvalidSession;
+            },
+            .dispatch => try self.handleDispatch(bytes, parsed),
+            else => log.info("ignored gateway opcode {d}", .{parsed.payload.op}),
+        }
+    }
+
+    fn handleDispatch(self: *Gateway, raw: []const u8, parsed: event.ParsedPayload) !void {
+        const type_name = parsed.payload.t orelse return;
+        if (std.mem.eql(u8, type_name, "READY")) {
+            const ready = try std.json.parseFromValueLeaky(Ready, parsed.arena.allocator(), parsed.payload.d, .{
+                .ignore_unknown_fields = true,
+            });
+            if (self.session_id) |id| self.allocator.free(id);
+            self.session_id = try self.allocator.dupe(u8, ready.session_id);
+            log.info("gateway ready", .{});
+            return;
+        }
+        if (std.mem.eql(u8, type_name, "RESUMED")) {
+            log.info("gateway resumed", .{});
+            return;
+        }
+
+        var parsed_event = event.parseEvent(self.allocator, raw) catch {
+            log.warn("dispatch parse failed for {s}", .{type_name});
+            return;
+        };
+        defer parsed_event.deinit();
+        log.info("dispatch event {s}", .{type_name});
+        if (self.options.handler) |handler| handler(self.options.handler_ctx, &parsed_event);
+    }
+};
+
+const HeartbeatState = struct {
+    gateway: *Gateway,
+    socket: *Socket,
+    stop: std.atomic.Value(bool) = .init(false),
+};
+
+fn heartbeatLoop(state: *HeartbeatState) void {
+    const interval_ms: i64 = @intCast(state.gateway.heartbeat_interval_ms);
+    while (!state.stop.load(.acquire) and !state.gateway.stop_flag.load(.acquire)) {
+        state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake) catch return;
+        if (state.stop.load(.acquire) or state.gateway.stop_flag.load(.acquire)) return;
+        const beat = encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq) catch return;
+        defer state.gateway.allocator.free(beat);
+        state.gateway.writeText(state.socket, beat) catch return;
+    }
+}
+
+pub fn fetchGatewayUrl(
+    allocator: std.mem.Allocator,
+    http: *std.http.Client,
+    tokens: *token.Manager,
+    api_base: []const u8,
+) ![]u8 {
+    const access = try tokens.get();
+    var auth_buf: [512]u8 = undefined;
+    const authorization = try std.fmt.bufPrint(&auth_buf, "QQBot {s}", .{access});
+    var url_writer: std.Io.Writer.Allocating = .init(allocator);
+    defer url_writer.deinit();
+    try url_writer.writer.print("{s}/gateway", .{api_base});
+
+    var response_writer: std.Io.Writer.Allocating = .init(allocator);
+    defer response_writer.deinit();
+    const result = try http.fetch(.{
+        .location = .{ .url = url_writer.written() },
+        .method = .GET,
+        .response_writer = &response_writer.writer,
+        .headers = .{
+            .authorization = .{ .override = authorization },
+            .user_agent = .{ .override = "qq-api/0.1.0" },
+        },
+    });
+    if (result.status != .ok) return error.GatewayRequestFailed;
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_writer.written(), .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidGatewayResponse;
+    const url_val = parsed.value.object.get("url") orelse return error.InvalidGatewayResponse;
+    if (url_val != .string or url_val.string.len == 0) return error.InvalidGatewayResponse;
+    return allocator.dupe(u8, url_val.string);
+}
+
+pub fn parseHello(allocator: std.mem.Allocator, bytes: []const u8) !Hello {
+    var parsed = try event.parsePayload(allocator, bytes);
+    defer parsed.deinit();
+    if (parsed.payload.op != @backingInt(event.Opcode.hello)) return error.ExpectedHello;
+    const HelloData = struct { heartbeat_interval: u32 };
+    const data = try std.json.parseFromValueLeaky(HelloData, parsed.arena.allocator(), parsed.payload.d, .{
+        .ignore_unknown_fields = true,
+    });
+    return .{ .heartbeat_interval = data.heartbeat_interval };
+}
+
+pub fn encodeIdentify(allocator: std.mem.Allocator, access_token: []const u8, intents: u32, shard: [2]u32) ![]u8 {
+    var token_buf: [512]u8 = undefined;
+    const identify_token = try std.fmt.bufPrint(&token_buf, "QQBot {s}", .{access_token});
+    return encodeJson(allocator, .{
+        .op = 2,
+        .d = .{
+            .token = identify_token,
+            .intents = intents,
+            .shard = shard,
+            .properties = .{
+                .@"$os" = "linux",
+                .@"$browser" = "qq-api",
+                .@"$device" = "qq-api",
+            },
+        },
+    });
+}
+
+pub fn encodeHeartbeat(allocator: std.mem.Allocator, seq: ?i64) ![]u8 {
+    if (seq) |value| {
+        return encodeJson(allocator, .{ .op = 1, .d = value });
+    }
+    return encodeJson(allocator, .{ .op = 1, .d = null });
+}
+
+pub fn encodeResume(allocator: std.mem.Allocator, access_token: []const u8, session_id: []const u8, seq: ?i64) ![]u8 {
+    var token_buf: [512]u8 = undefined;
+    const resume_token = try std.fmt.bufPrint(&token_buf, "QQBot {s}", .{access_token});
+    return encodeJson(allocator, .{
+        .op = 6,
+        .d = .{
+            .token = resume_token,
+            .session_id = session_id,
+            .seq = seq,
+        },
+    });
+}
+
+fn encodeJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = true }, &writer.writer);
+    return writer.toOwnedSlice();
+}
+
+fn backoff(io: std.Io, attempt: u32) !void {
+    const shift: u6 = @intCast(@min(attempt, 5));
+    const ms: i64 = @as(i64, 250) << shift;
+    try io.sleep(.fromMilliseconds(ms), .awake);
+}
+
+const Socket = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    stream_reader: std.Io.net.Stream.Reader,
+    stream_writer: std.Io.net.Stream.Writer,
+    tls: ?std.crypto.tls.Client = null,
+    ca_bundle: std.crypto.Certificate.Bundle = .empty,
+    ca_lock: std.Io.RwLock = .init,
+    read_buf: []u8,
+    write_buf: []u8,
+    tls_read_buf: []u8,
+    tls_write_buf: []u8,
+    closed: bool = false,
+
+    fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8) !*Socket {
+        const uri = try std.Uri.parse(url);
+        const tls = std.mem.eql(u8, uri.scheme, "wss") or std.mem.eql(u8, uri.scheme, "https");
+        if (!tls and !std.mem.eql(u8, uri.scheme, "ws") and !std.mem.eql(u8, uri.scheme, "http")) {
+            return error.UnsupportedGatewayScheme;
+        }
+        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
+        const port: u16 = uri.port orelse if (tls) 443 else 80;
+        const stream = try host.connect(io, port, .{ .mode = .stream });
+        errdefer stream.close(io);
+
+        const tls_len = std.crypto.tls.Client.min_buffer_len;
+        const sock = try allocator.create(Socket);
+        errdefer allocator.destroy(sock);
+        sock.* = .{
+            .allocator = allocator,
+            .io = io,
+            .stream = stream,
+            .stream_reader = undefined,
+            .stream_writer = undefined,
+            .read_buf = try allocator.alloc(u8, 16 * 1024),
+            .write_buf = try allocator.alloc(u8, 16 * 1024),
+            .tls_read_buf = try allocator.alloc(u8, if (tls) tls_len + 16 * 1024 else 0),
+            .tls_write_buf = try allocator.alloc(u8, if (tls) tls_len else 0),
+        };
+        errdefer sock.freeBuffers();
+
+        sock.stream_reader = stream.reader(io, sock.read_buf);
+        sock.stream_writer = stream.writer(io, sock.write_buf);
+
+        if (tls) {
+            const now = std.Io.Clock.real.now(io);
+            try sock.ca_bundle.rescan(allocator, io, now);
+            var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+            io.random(&entropy);
+            sock.tls = try std.crypto.tls.Client.init(
+                &sock.stream_reader.interface,
+                &sock.stream_writer.interface,
+                .{
+                    .host = .{ .explicit = host.bytes },
+                    .ca = .{ .bundle = .{
+                        .gpa = allocator,
+                        .io = io,
+                        .lock = &sock.ca_lock,
+                        .bundle = &sock.ca_bundle,
+                    } },
+                    .read_buffer = sock.tls_read_buf,
+                    .write_buffer = sock.tls_write_buf,
+                    .entropy = &entropy,
+                    .realtime_now = now,
+                    .allow_truncation_attacks = true,
+                },
+            );
+        }
+
+        try sock.handshake(uri, host.bytes, port, tls);
+        return sock;
+    }
+
+    fn handshake(self: *Socket, uri: std.Uri, host: []const u8, port: u16, tls: bool) !void {
+        var key_raw: [16]u8 = undefined;
+        self.io.random(&key_raw);
+        var key_b64: [24]u8 = undefined;
+        const key = std.base64.standard.Encoder.encode(&key_b64, &key_raw);
+
+        var path_buf: [512]u8 = undefined;
+        const path = try uri.path.toRaw(&path_buf);
+        const path_text = if (path.len == 0) "/" else path;
+
+        const out = self.writer();
+        try out.print("GET {s} HTTP/1.1\r\n", .{path_text});
+        if ((tls and port != 443) or (!tls and port != 80)) {
+            try out.print("Host: {s}:{d}\r\n", .{ host, port });
+        } else {
+            try out.print("Host: {s}\r\n", .{host});
+        }
+        try out.writeAll("Upgrade: websocket\r\nConnection: Upgrade\r\n");
+        try out.print("Sec-WebSocket-Key: {s}\r\n", .{key});
+        try out.writeAll("Sec-WebSocket-Version: 13\r\n\r\n");
+        try out.flush();
+
+        var header_buf: [4096]u8 = undefined;
+        const header = try readHttpHead(self.reader(), &header_buf);
+        if (std.mem.indexOf(u8, header, " 101 ") == null) return error.WebSocketUpgradeFailed;
+
+        var sha1 = std.crypto.hash.Sha1.init(.{});
+        sha1.update(key);
+        sha1.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+        sha1.final(&digest);
+        var accept_buf: [28]u8 = undefined;
+        const accept = std.base64.standard.Encoder.encode(&accept_buf, &digest);
+        if (std.mem.indexOf(u8, header, accept) == null) return error.WebSocketAcceptMismatch;
+    }
+
+    fn reader(self: *Socket) *std.Io.Reader {
+        if (self.tls) |*tls_client| return &tls_client.reader;
+        return &self.stream_reader.interface;
+    }
+
+    fn writer(self: *Socket) *std.Io.Writer {
+        if (self.tls) |*tls_client| return &tls_client.writer;
+        return &self.stream_writer.interface;
+    }
+
+    fn writeText(self: *Socket, io: std.Io, text: []const u8) !void {
+        var mask: [4]u8 = undefined;
+        io.random(&mask);
+        try writeClientFrame(self.writer(), text, .text, mask);
+        try self.writer().flush();
+        if (self.tls != null) try self.stream_writer.interface.flush();
+    }
+
+    fn readText(self: *Socket, allocator: std.mem.Allocator) ![]u8 {
+        while (true) {
+            const frame = try readServerFrame(self.reader(), allocator);
+            defer allocator.free(frame.payload);
+            switch (frame.opcode) {
+                .text, .binary => return allocator.dupe(u8, frame.payload),
+                .ping => {
+                    var mask: [4]u8 = undefined;
+                    self.io.random(&mask);
+                    try writeClientFrame(self.writer(), frame.payload, .pong, mask);
+                    try self.writer().flush();
+                },
+                .pong => {},
+                .connection_close => return error.ConnectionClose,
+                else => return error.UnexpectedOpCode,
+            }
+        }
+    }
+
+    fn close(self: *Socket) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stream.close(self.io);
+        self.ca_bundle.deinit(self.allocator);
+        self.freeBuffers();
+    }
+
+    fn freeBuffers(self: *Socket) void {
+        self.allocator.free(self.read_buf);
+        self.allocator.free(self.write_buf);
+        self.allocator.free(self.tls_read_buf);
+        self.allocator.free(self.tls_write_buf);
+    }
+};
+
+const Opcode = std.http.Server.WebSocket.Opcode;
+
+const Frame = struct {
+    opcode: Opcode,
+    payload: []u8,
+};
+
+fn writeClientFrame(writer: *std.Io.Writer, payload: []const u8, opcode: Opcode, mask: [4]u8) !void {
+    try writer.writeByte(@bitCast(@as(std.http.Server.WebSocket.Header0, .{
+        .opcode = opcode,
+        .fin = true,
+    })));
+    switch (payload.len) {
+        0...125 => try writer.writeByte(@bitCast(@as(std.http.Server.WebSocket.Header1, .{
+            .payload_len = @fromBackingInt(@intCast(payload.len)),
+            .mask = true,
+        }))),
+        126...0xffff => {
+            try writer.writeByte(@bitCast(@as(std.http.Server.WebSocket.Header1, .{
+                .payload_len = .len16,
+                .mask = true,
+            })));
+            try writer.writeInt(u16, @intCast(payload.len), .big);
+        },
+        else => {
+            try writer.writeByte(@bitCast(@as(std.http.Server.WebSocket.Header1, .{
+                .payload_len = .len64,
+                .mask = true,
+            })));
+            try writer.writeInt(u64, payload.len, .big);
+        },
+    }
+    try writer.writeAll(&mask);
+    for (payload, 0..) |byte, i| try writer.writeByte(byte ^ mask[i % 4]);
+}
+
+fn readServerFrame(reader: *std.Io.Reader, allocator: std.mem.Allocator) !Frame {
+    const header = try reader.takeArray(2);
+    const h0: std.http.Server.WebSocket.Header0 = @bitCast(header[0]);
+    const h1: std.http.Server.WebSocket.Header1 = @bitCast(header[1]);
+    if (!h0.fin) return error.FragmentedFrame;
+    const len: usize = switch (h1.payload_len) {
+        .len16 => try reader.takeInt(u16, .big),
+        .len64 => std.math.cast(usize, try reader.takeInt(u64, .big)) orelse return error.MessageOversize,
+        else => @backingInt(h1.payload_len),
+    };
+    if (len > 1024 * 1024) return error.MessageOversize;
+    var mask: [4]u8 = .{ 0, 0, 0, 0 };
+    if (h1.mask) mask = (try reader.takeArray(4)).*;
+    const payload = try allocator.alloc(u8, len);
+    errdefer allocator.free(payload);
+    try reader.readSliceAll(payload);
+    if (h1.mask) {
+        for (payload, 0..) |*byte, i| byte.* ^= mask[i % 4];
+    }
+    return .{ .opcode = h0.opcode, .payload = payload };
+}
+
+fn readHttpHead(reader: *std.Io.Reader, buf: []u8) ![]const u8 {
+    var n: usize = 0;
+    while (n < buf.len) {
+        buf[n] = try reader.takeByte();
+        n += 1;
+        if (n >= 4 and std.mem.eql(u8, buf[n - 4 .. n], "\r\n\r\n")) return buf[0..n];
+    }
+    return error.HttpHeadersOversize;
+}
+
+test "hello identify heartbeat resume payloads" {
+    const hello = try parseHello(std.testing.allocator, "{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}");
+    try std.testing.expectEqual(@as(u32, 45000), hello.heartbeat_interval);
+
+    const identify = try encodeIdentify(std.testing.allocator, "tok", intent_group_and_c2c, default_shard);
+    defer std.testing.allocator.free(identify);
+    try std.testing.expect(std.mem.indexOf(u8, identify, "\"op\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, identify, "QQBot tok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, identify, "33554432") != null);
+
+    const beat = try encodeHeartbeat(std.testing.allocator, 7);
+    defer std.testing.allocator.free(beat);
+    try std.testing.expectEqualStrings("{\"op\":1,\"d\":7}", beat);
+
+    const resume_payload = try encodeResume(std.testing.allocator, "tok", "sess", 7);
+    defer std.testing.allocator.free(resume_payload);
+    try std.testing.expect(std.mem.indexOf(u8, resume_payload, "\"op\":6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resume_payload, "sess") != null);
+}
+
+test "intent covers C2C and group at messages" {
+    try std.testing.expectEqual(@as(u32, 1 << 25), intent_group_and_c2c);
+}
+
+const MockGateway = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    stop: std.atomic.Value(bool) = .init(false),
+    saw_identify: std.atomic.Value(bool) = .init(false),
+    saw_heartbeat: std.atomic.Value(bool) = .init(false),
+};
+
+fn mockGatewayServe(state: *MockGateway) void {
+    while (!state.stop.load(.acquire)) {
+        const stream = state.server.accept(state.io) catch return;
+        handleMockGateway(state, stream) catch {};
+        stream.close(state.io);
+    }
+}
+
+fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
+    var recv_buf: [8192]u8 = undefined;
+    var send_buf: [8192]u8 = undefined;
+    var reader = stream.reader(state.io, &recv_buf);
+    var writer = stream.writer(state.io, &send_buf);
+    var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try http_server.receiveHead();
+    if (std.mem.eql(u8, request.head.target, "/gateway")) {
+        try request.respond("{\"url\":\"ws://127.0.0.1/unused\"}", .{
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
+        return;
+    }
+
+    const upgrade = request.upgradeRequested();
+    const key = switch (upgrade) {
+        .websocket => |k| k orelse return error.MissingKey,
+        else => return error.NotWebsocket,
+    };
+    var ws = try request.respondWebSocket(.{ .key = key });
+    try ws.flush();
+    try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":200}}", .text);
+
+    const identify = try ws.readSmallMessage();
+    if (std.mem.indexOf(u8, identify.data, "\"op\":2") != null) state.saw_identify.store(true, .release);
+    try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
+    try ws.writeMessage("{\"id\":\"e1\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hi\",\"author\":{\"user_openid\":\"U\"}}}", .text);
+    try ws.writeMessage("{\"id\":\"e2\",\"op\":0,\"s\":3,\"t\":\"GROUP_AT_MESSAGE_CREATE\",\"d\":{\"id\":\"m2\",\"content\":\"yo\",\"group_openid\":\"G\",\"author\":{\"member_openid\":\"M\"}}}", .text);
+
+    const maybe_hb = ws.readSmallMessage() catch return;
+    if (std.mem.indexOf(u8, maybe_hb.data, "\"op\":1") != null) {
+        state.saw_heartbeat.store(true, .release);
+        try ws.writeMessage("{\"op\":11}", .text);
+    }
+}
+
+test "local gateway mock identify and dispatch" {
+    const io = std.testing.io;
+    var state: MockGateway = .{ .io = io, .server = undefined };
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    state.server = try addr.listen(io, .{ .reuse_address = true });
+    const port = state.server.socket.address.getPort();
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, mockGatewayServe, .{&state});
+    defer {
+        state.stop.store(true, .release);
+        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", port)) |wake| {
+            if (wake.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        } else |_| {}
+        thread.join();
+    }
+
+    var url_buf: [64]u8 = undefined;
+    const ws_url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/websocket", .{port});
+    const sock = try Socket.connect(std.testing.allocator, io, ws_url);
+    defer {
+        sock.close();
+        std.testing.allocator.destroy(sock);
+    }
+    const hello_text = try sock.readText(std.testing.allocator);
+    defer std.testing.allocator.free(hello_text);
+    const hello = try parseHello(std.testing.allocator, hello_text);
+    try std.testing.expectEqual(@as(u32, 200), hello.heartbeat_interval);
+
+    const identify = try encodeIdentify(std.testing.allocator, "tok", intent_group_and_c2c, default_shard);
+    defer std.testing.allocator.free(identify);
+    try sock.writeText(io, identify);
+
+    const ready = try sock.readText(std.testing.allocator);
+    defer std.testing.allocator.free(ready);
+    try std.testing.expect(std.mem.indexOf(u8, ready, "READY") != null);
+
+    const c2c = try sock.readText(std.testing.allocator);
+    defer std.testing.allocator.free(c2c);
+    var c2c_event = try event.parseEvent(std.testing.allocator, c2c);
+    defer c2c_event.deinit();
+    try std.testing.expect(c2c_event.event == .c2c_message_create);
+
+    const group = try sock.readText(std.testing.allocator);
+    defer std.testing.allocator.free(group);
+    var group_event = try event.parseEvent(std.testing.allocator, group);
+    defer group_event.deinit();
+    try std.testing.expect(group_event.event == .group_at_message_create);
+    try std.testing.expect(state.saw_identify.load(.acquire));
+}

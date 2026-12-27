@@ -1,0 +1,144 @@
+//! Ed25519 helpers for QQ Bot webhook signatures.
+//!
+//! QQ derives a 32-byte seed by repeating the bot secret until it is at least
+//! 32 bytes, then truncating. Incoming callbacks sign `timestamp || body`.
+//! Callback URL validation signs `event_ts || plain_token`.
+
+const std = @import("std");
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const seed_length = Ed25519.KeyPair.seed_length;
+pub const signature_length = Ed25519.Signature.encoded_length;
+pub const signature_hex_length = signature_length * 2;
+
+pub const Error = error{
+    EmptySecret,
+    InvalidSignatureEncoding,
+    InvalidSignatureLength,
+    SignatureRejected,
+};
+
+pub fn deriveSeed(secret: []const u8) Error![seed_length]u8 {
+    if (secret.len == 0) return error.EmptySecret;
+    var seed: [seed_length]u8 = undefined;
+    for (&seed, 0..) |*byte, i| byte.* = secret[i % secret.len];
+    return seed;
+}
+
+pub fn keyPairFromSecret(secret: []const u8) Error!Ed25519.KeyPair {
+    const seed = try deriveSeed(secret);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch return error.SignatureRejected;
+}
+
+pub fn publicKeyBytes(secret: []const u8) Error![Ed25519.PublicKey.encoded_length]u8 {
+    const kp = try keyPairFromSecret(secret);
+    return kp.public_key.toBytes();
+}
+
+/// Sign `timestamp || body` and return lowercase hex.
+pub fn signHex(
+    secret: []const u8,
+    timestamp: []const u8,
+    body: []const u8,
+    out_hex: *[signature_hex_length]u8,
+) Error!void {
+    const kp = try keyPairFromSecret(secret);
+    const total = timestamp.len + body.len;
+    var stack: [4096]u8 = undefined;
+    const buf = if (total <= stack.len) stack[0..total] else blk: {
+        break :blk std.heap.page_allocator.alloc(u8, total) catch return error.SignatureRejected;
+    };
+    defer if (total > stack.len) std.heap.page_allocator.free(buf);
+    @memcpy(buf[0..timestamp.len], timestamp);
+    @memcpy(buf[timestamp.len..], body);
+    const sig = kp.sign(buf, null) catch return error.SignatureRejected;
+    out_hex.* = std.fmt.bytesToHex(sig.toBytes(), .lower);
+}
+
+pub fn signValidation(
+    secret: []const u8,
+    event_ts: []const u8,
+    plain_token: []const u8,
+    out_hex: *[signature_hex_length]u8,
+) Error!void {
+    return signHex(secret, event_ts, plain_token, out_hex);
+}
+
+pub fn verify(
+    secret: []const u8,
+    timestamp: []const u8,
+    body: []const u8,
+    signature_hex: []const u8,
+) Error!void {
+    if (signature_hex.len != signature_hex_length) return error.InvalidSignatureLength;
+    var sig_bytes: [signature_length]u8 = undefined;
+    _ = std.fmt.hexToBytes(&sig_bytes, signature_hex) catch return error.InvalidSignatureEncoding;
+    // Official samples reject signatures whose high 3 bits of the last byte are set.
+    if (sig_bytes[signature_length - 1] & 224 != 0) return error.SignatureRejected;
+
+    const kp = try keyPairFromSecret(secret);
+    const total = timestamp.len + body.len;
+    var stack: [4096]u8 = undefined;
+    const buf = if (total <= stack.len) stack[0..total] else blk: {
+        break :blk std.heap.page_allocator.alloc(u8, total) catch return error.SignatureRejected;
+    };
+    defer if (total > stack.len) std.heap.page_allocator.free(buf);
+    @memcpy(buf[0..timestamp.len], timestamp);
+    @memcpy(buf[timestamp.len..], body);
+
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(buf, kp.public_key) catch return error.SignatureRejected;
+}
+
+test "deriveSeed matches official repeat rule" {
+    const seed = try deriveSeed("naOC0ocQE3shWLAfffVLB1rhYPG7");
+    try std.testing.expectEqualStrings("naOC0ocQE3shWLAfffVLB1rhYPG7naOC", &seed);
+}
+
+test "public key matches official demo" {
+    const pk = try publicKeyBytes("naOC0ocQE3shWLAfffVLB1rhYPG7");
+    const expected = [_]u8{ 215, 195, 98, 254, 120, 174, 248, 31, 242, 50, 135, 180, 147, 98, 139, 93, 176, 42, 60, 79, 227, 11, 33, 94, 77, 25, 96, 155, 93, 118, 103, 58 };
+    try std.testing.expectEqualSlices(u8, &expected, &pk);
+}
+
+test "validation signature matches official webhook example" {
+    var hex: [signature_hex_length]u8 = undefined;
+    try signValidation("DG5g3B4j9X2KOErG", "1725442341", "Arq0D5A61EgUu4OxUvOp", &hex);
+    try std.testing.expectEqualStrings(
+        "87befc99c42c651b3aac0278e71ada338433ae26fcb24307bdc5ad38c1adc2d01bcfcadc0842edac85e85205028a1132afe09280305f13aa6909ffc2d652c706",
+        &hex,
+    );
+}
+
+test "verify accepts a signature produced by signHex" {
+    const secret = "naOC0ocQE3shWLAfffVLB1rhYPG7";
+    const ts = "1725442341";
+    const body = "{ \"op\": 0,\"d\": {}, \"t\": \"GATEWAY_EVENT_NAME\"}";
+    var hex: [signature_hex_length]u8 = undefined;
+    try signHex(secret, ts, body, &hex);
+    try verify(secret, ts, body, &hex);
+}
+
+test "verify rejects tampered body" {
+    const secret = "naOC0ocQE3shWLAfffVLB1rhYPG7";
+    var hex: [signature_hex_length]u8 = undefined;
+    try signHex(secret, "1725442341", "{\"op\":0}", &hex);
+    try std.testing.expectError(error.SignatureRejected, verify(secret, "1725442341", "{\"op\":1}", &hex));
+}
+
+test "verify rejects bad hex and empty secret" {
+    try std.testing.expectError(error.EmptySecret, deriveSeed(""));
+    try std.testing.expectError(error.InvalidSignatureLength, verify("secret", "1", "{}", "abcd"));
+    const long: [128]u8 = @splat('z');
+    try std.testing.expectError(error.InvalidSignatureEncoding, verify("secretsecretsecretsecretsecret12", "1", "{}", &long));
+}
+
+test "published 2024 event signature sample does not verify" {
+    // The official sign.html sample lists this hex for the given secret, body,
+    // and timestamp. Zig 0.17.1 Ed25519 verification fails for that tuple, while
+    // the webhook validation sample does verify. Live QQ callbacks remain UNVERIFIED.
+    const secret = "naOC0ocQE3shWLAfffVLB1rhYPG7";
+    const body = "{ \"op\": 0,\"d\": {}, \"t\": \"GATEWAY_EVENT_NAME\"}";
+    const published = "865ad13a61752ca65e26bde6676459cd36cf1be609375b37bd62af366e1dc25a8dc789ba7f14e017ada3d554c671a911bfdf075ba54835b23391d509579ed002";
+    try std.testing.expectError(error.SignatureRejected, verify(secret, "1725442341", body, published));
+}

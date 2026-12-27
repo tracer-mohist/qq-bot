@@ -1,0 +1,357 @@
+//! QQ Bot gateway payload and event parsing.
+//!
+//! Parsed events keep slices into the JSON arena owned by `Parsed`. Call
+//! `deinit` when the event is no longer needed. Message bodies are available
+//! to callers and must not be written to default logs.
+
+const std = @import("std");
+
+pub const Opcode = enum(i32) {
+    dispatch = 0,
+    heartbeat = 1,
+    identify = 2,
+    resume_session = 6,
+    reconnect = 7,
+    invalid_session = 9,
+    hello = 10,
+    heartbeat_ack = 11,
+    http_callback_ack = 12,
+    http_callback_validation = 13,
+    _,
+};
+
+pub const MessageType = enum(i32) {
+    text = 0,
+    ark = 3,
+    parallel = 101,
+    chat_history = 102,
+    quote = 103,
+    nudge = 104,
+    _,
+};
+
+pub const User = struct {
+    id: ?[]const u8 = null,
+    username: ?[]const u8 = null,
+    avatar: ?[]const u8 = null,
+    bot: ?bool = null,
+    union_openid: ?[]const u8 = null,
+    user_openid: ?[]const u8 = null,
+    member_openid: ?[]const u8 = null,
+    member_role: ?[]const u8 = null,
+    member_nickname: ?[]const u8 = null,
+};
+
+pub const MessageScene = struct {
+    source: ?[]const u8 = null,
+    ext: []const []const u8 = &.{},
+};
+
+pub const Attachment = struct {
+    url: ?[]const u8 = null,
+    filename: ?[]const u8 = null,
+    width: ?i32 = null,
+    height: ?i32 = null,
+    size: ?i64 = null,
+    content_type: ?[]const u8 = null,
+    voice_wav_url: ?[]const u8 = null,
+    asr_refer_text: ?[]const u8 = null,
+};
+
+pub const ArkData = struct {
+    prompt: ?[]const u8 = null,
+    ark_type: ?[]const u8 = null,
+    ark_name: ?[]const u8 = null,
+    fields: ?std.json.Value = null,
+};
+
+pub const MsgElement = struct {
+    msg_idx: ?[]const u8 = null,
+    message_type: ?i32 = null,
+    content: ?[]const u8 = null,
+    attachments: []const Attachment = &.{},
+    ark_data: ?ArkData = null,
+    msg_elements: []const MsgElement = &.{},
+};
+
+pub const Mention = struct {
+    id: ?[]const u8 = null,
+    username: ?[]const u8 = null,
+    bot: ?bool = null,
+    member_openid: ?[]const u8 = null,
+    member_role: ?[]const u8 = null,
+    is_you: ?bool = null,
+    scope: ?[]const u8 = null,
+    member_nickname: ?[]const u8 = null,
+};
+
+pub const NudgeUser = struct {
+    id: ?[]const u8 = null,
+    username: ?[]const u8 = null,
+    user_openid: ?[]const u8 = null,
+    union_openid: ?[]const u8 = null,
+    member_openid: ?[]const u8 = null,
+    member_nickname: ?[]const u8 = null,
+    bot: ?bool = null,
+    is_you: ?bool = null,
+};
+
+pub const Nudge = struct {
+    from: ?NudgeUser = null,
+    to: ?NudgeUser = null,
+    action: ?[]const u8 = null,
+};
+
+pub const C2cMessage = struct {
+    id: []const u8,
+    author: User = .{},
+    content: []const u8 = "",
+    timestamp: ?[]const u8 = null,
+    message_type: i32 = 0,
+    message_scene: ?MessageScene = null,
+    attachments: []const Attachment = &.{},
+    ark_data: ?ArkData = null,
+    msg_elements: []const MsgElement = &.{},
+    nudge: ?Nudge = null,
+};
+
+pub const GroupMessage = struct {
+    id: []const u8,
+    author: User = .{},
+    content: []const u8 = "",
+    group_openid: []const u8,
+    timestamp: ?[]const u8 = null,
+    message_type: i32 = 0,
+    message_scene: ?MessageScene = null,
+    attachments: []const Attachment = &.{},
+    mentions: []const Mention = &.{},
+    ark_data: ?ArkData = null,
+    msg_elements: []const MsgElement = &.{},
+    union_group_openid: ?[]const u8 = null,
+    nudge: ?Nudge = null,
+};
+
+pub const FriendEvent = struct {
+    timestamp: ?i64 = null,
+    openid: ?[]const u8 = null,
+};
+
+pub const GroupRobotEvent = struct {
+    timestamp: ?i64 = null,
+    group_openid: ?[]const u8 = null,
+    op_member_openid: ?[]const u8 = null,
+    union_group_openid: ?[]const u8 = null,
+};
+
+pub const ValidationRequest = struct {
+    plain_token: []const u8,
+    event_ts: []const u8,
+};
+
+pub const UnknownDispatch = struct {
+    type_name: []const u8,
+    data: std.json.Value,
+};
+
+pub const Event = union(enum) {
+    c2c_message_create: C2cMessage,
+    group_at_message_create: GroupMessage,
+    group_message_create: GroupMessage,
+    friend_add: FriendEvent,
+    friend_del: FriendEvent,
+    c2c_msg_reject: FriendEvent,
+    c2c_msg_receive: FriendEvent,
+    group_add_robot: GroupRobotEvent,
+    group_del_robot: GroupRobotEvent,
+    unknown: UnknownDispatch,
+};
+
+pub const Payload = struct {
+    id: ?[]const u8 = null,
+    op: i32,
+    d: std.json.Value = .null,
+    s: ?i64 = null,
+    t: ?[]const u8 = null,
+};
+
+pub const ParsedPayload = struct {
+    arena: *std.heap.ArenaAllocator,
+    payload: Payload,
+
+    pub fn deinit(self: *ParsedPayload) void {
+        const allocator = self.arena.child_allocator;
+        self.arena.deinit();
+        allocator.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+pub const ParsedEvent = struct {
+    arena: *std.heap.ArenaAllocator,
+    event: Event,
+    event_id: ?[]const u8,
+    sequence: ?i64,
+
+    pub fn deinit(self: *ParsedEvent) void {
+        const allocator = self.arena.child_allocator;
+        self.arena.deinit();
+        allocator.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+const parse_options: std.json.ParseOptions = .{
+    .ignore_unknown_fields = true,
+    .allocate = .alloc_always,
+};
+
+pub fn parsePayload(allocator: std.mem.Allocator, bytes: []const u8) !ParsedPayload {
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+
+    const payload = try std.json.parseFromSliceLeaky(Payload, arena.allocator(), bytes, parse_options);
+    return .{ .arena = arena, .payload = payload };
+}
+
+pub fn parseValidation(arena: std.mem.Allocator, data: std.json.Value) !ValidationRequest {
+    return std.json.parseFromValueLeaky(ValidationRequest, arena, data, parse_options);
+}
+
+pub fn parseDispatch(allocator: std.mem.Allocator, payload: Payload, arena_src: std.mem.Allocator) !Event {
+    _ = allocator;
+    const type_name = payload.t orelse return error.MissingEventType;
+    if (std.mem.eql(u8, type_name, "C2C_MESSAGE_CREATE")) {
+        return .{ .c2c_message_create = try std.json.parseFromValueLeaky(C2cMessage, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "GROUP_AT_MESSAGE_CREATE")) {
+        return .{ .group_at_message_create = try std.json.parseFromValueLeaky(GroupMessage, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "GROUP_MESSAGE_CREATE")) {
+        return .{ .group_message_create = try std.json.parseFromValueLeaky(GroupMessage, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "FRIEND_ADD")) {
+        return .{ .friend_add = try std.json.parseFromValueLeaky(FriendEvent, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "FRIEND_DEL")) {
+        return .{ .friend_del = try std.json.parseFromValueLeaky(FriendEvent, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "C2C_MSG_REJECT")) {
+        return .{ .c2c_msg_reject = try std.json.parseFromValueLeaky(FriendEvent, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "C2C_MSG_RECEIVE")) {
+        return .{ .c2c_msg_receive = try std.json.parseFromValueLeaky(FriendEvent, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "GROUP_ADD_ROBOT")) {
+        return .{ .group_add_robot = try std.json.parseFromValueLeaky(GroupRobotEvent, arena_src, payload.d, parse_options) };
+    }
+    if (std.mem.eql(u8, type_name, "GROUP_DEL_ROBOT")) {
+        return .{ .group_del_robot = try std.json.parseFromValueLeaky(GroupRobotEvent, arena_src, payload.d, parse_options) };
+    }
+    return .{ .unknown = .{ .type_name = type_name, .data = payload.d } };
+}
+
+pub fn parseEvent(allocator: std.mem.Allocator, bytes: []const u8) !ParsedEvent {
+    var parsed = try parsePayload(allocator, bytes);
+    errdefer parsed.deinit();
+    if (parsed.payload.op != @backingInt(Opcode.dispatch)) return error.NotDispatch;
+    const event = try parseDispatch(allocator, parsed.payload, parsed.arena.allocator());
+    return .{
+        .arena = parsed.arena,
+        .event = event,
+        .event_id = parsed.payload.id,
+        .sequence = parsed.payload.s,
+    };
+}
+
+pub fn sceneValue(scene: ?MessageScene, key: []const u8) ?[]const u8 {
+    const ext = (scene orelse return null).ext;
+    for (ext) |entry| {
+        if (std.mem.startsWith(u8, entry, key) and entry.len > key.len and entry[key.len] == '=') {
+            return entry[key.len + 1 ..];
+        }
+    }
+    return null;
+}
+
+test "parse C2C text event" {
+    const bytes =
+        \\{"id":"evt-1","op":0,"s":7,"t":"C2C_MESSAGE_CREATE","d":{"id":"ROBOT1.0_abc","author":{"id":"USER","user_openid":"USER","username":"","bot":false},"content":"hello","message_type":0,"message_scene":{"source":"default","ext":["msg_idx=REFIDX_1=="]},"timestamp":"2026-07-21T10:00:00+08:00"}}
+    ;
+    var parsed = try parseEvent(std.testing.allocator, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("evt-1", parsed.event_id.?);
+    try std.testing.expectEqual(@as(?i64, 7), parsed.sequence);
+    const msg = parsed.event.c2c_message_create;
+    try std.testing.expectEqualStrings("ROBOT1.0_abc", msg.id);
+    try std.testing.expectEqualStrings("USER", msg.author.user_openid.?);
+    try std.testing.expectEqualStrings("hello", msg.content);
+    try std.testing.expectEqualStrings("REFIDX_1==", sceneValue(msg.message_scene, "msg_idx").?);
+}
+
+test "parse group at message" {
+    const bytes =
+        \\{"id":"evt-2","op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"ROBOT1.0_g","author":{"member_openid":"MEM","member_role":"member","username":"Ming"},"content":"/weather","group_openid":"GROUP","message_type":0,"mentions":[{"member_openid":"OTHER","scope":"single"}]}}
+    ;
+    var parsed = try parseEvent(std.testing.allocator, bytes);
+    defer parsed.deinit();
+    const msg = parsed.event.group_at_message_create;
+    try std.testing.expectEqualStrings("GROUP", msg.group_openid);
+    try std.testing.expectEqualStrings("/weather", msg.content);
+    try std.testing.expectEqualStrings("MEM", msg.author.member_openid.?);
+    try std.testing.expectEqual(@as(usize, 1), msg.mentions.len);
+}
+
+test "parse group full message and unknown event" {
+    const group =
+        \\{"op":0,"t":"GROUP_MESSAGE_CREATE","d":{"id":"m","content":"hi","group_openid":"G"}}
+    ;
+    var parsed_group = try parseEvent(std.testing.allocator, group);
+    defer parsed_group.deinit();
+    try std.testing.expectEqualStrings("hi", parsed_group.event.group_message_create.content);
+
+    const unknown =
+        \\{"op":0,"t":"GROUP_BOT_RECV_SCOPE_CHANGE","d":{"group_openid":"G"}}
+    ;
+    var parsed_unknown = try parseEvent(std.testing.allocator, unknown);
+    defer parsed_unknown.deinit();
+    try std.testing.expectEqualStrings("GROUP_BOT_RECV_SCOPE_CHANGE", parsed_unknown.event.unknown.type_name);
+}
+
+test "parse validation payload" {
+    const bytes =
+        \\{"d":{"plain_token":"Arq0D5A61EgUu4OxUvOp","event_ts":"1725442341"},"op":13}
+    ;
+    var parsed = try parsePayload(std.testing.allocator, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i32, 13), parsed.payload.op);
+    const req = try parseValidation(parsed.arena.allocator(), parsed.payload.d);
+    try std.testing.expectEqualStrings("Arq0D5A61EgUu4OxUvOp", req.plain_token);
+    try std.testing.expectEqualStrings("1725442341", req.event_ts);
+}
+
+test "parse quote and nudge fields" {
+    const quote =
+        \\{"op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"q","content":"thanks","message_type":103,"msg_elements":[{"msg_idx":"REF","message_type":103,"content":"quoted"}],"message_scene":{"ext":["ref_msg_idx=REF","msg_idx=NEW"]}}}
+    ;
+    var parsed_quote = try parseEvent(std.testing.allocator, quote);
+    defer parsed_quote.deinit();
+    const q = parsed_quote.event.c2c_message_create;
+    try std.testing.expectEqual(@as(i32, 103), q.message_type);
+    try std.testing.expectEqualStrings("quoted", q.msg_elements[0].content.?);
+
+    const nudge =
+        \\{"op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"n","content":"nudge","message_type":104,"nudge":{"from":{"user_openid":"U"},"to":{"user_openid":"B"},"action":"nudge"}}}
+    ;
+    var parsed_nudge = try parseEvent(std.testing.allocator, nudge);
+    defer parsed_nudge.deinit();
+    try std.testing.expectEqualStrings("nudge", parsed_nudge.event.c2c_message_create.nudge.?.action.?);
+}
+
+test "reject dispatch without type and non-dispatch parseEvent" {
+    try std.testing.expectError(error.NotDispatch, parseEvent(std.testing.allocator, "{\"op\":13,\"d\":{}}"));
+    var parsed = try parsePayload(std.testing.allocator, "{\"op\":0,\"d\":{}}");
+    defer parsed.deinit();
+    try std.testing.expectError(error.MissingEventType, parseDispatch(std.testing.allocator, parsed.payload, parsed.arena.allocator()));
+}
