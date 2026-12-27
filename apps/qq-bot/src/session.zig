@@ -2,11 +2,13 @@
 //!
 //! Turn code uses `open`, `appendUser`, `appendAssistant`, and `modelMessages`.
 //! Chat keys are `(chat_type, openid)` and never Gateway `session_id`.
+//! The interaction tree is `packages/trpg-core/history.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ports = @import("ports.zig");
-const history = @import("trpg/history.zig");
+const trpg_core = @import("trpg_core");
+const history = trpg_core.history;
 
 pub const Session = struct {
     key: []u8,
@@ -85,22 +87,29 @@ pub const SessionStore = struct {
     pub fn appendUserMsg(self: *SessionStore, session: *Session, text: []const u8, qq_msg_id: ?[]const u8) history.Error!void {
         _ = self;
         _ = qq_msg_id;
-        _ = try session.tree.append(.public, "", .user, text, false);
+        _ = try session.tree.append(session.tree.head_id, &.{
+            .{ .visibility = .public, .role = .user, .text = text },
+        }, false);
     }
 
     pub fn appendAssistant(self: *SessionStore, session: *Session, text: []const u8) history.Error!void {
         _ = self;
-        _ = try session.tree.append(.public, "", .assistant, text, false);
+        _ = try session.tree.append(session.tree.head_id, &.{
+            .{ .visibility = .public, .role = .assistant, .text = text },
+        }, false);
     }
 
     pub fn appendPlayer(self: *SessionStore, session: *Session, reader_id: []const u8, text: []const u8) history.Error!void {
         _ = self;
-        _ = try session.tree.append(.player, reader_id, .user, text, false);
+        _ = try session.tree.append(session.tree.head_id, &.{
+            .{ .visibility = .player, .player_id = reader_id, .role = .user, .text = text },
+        }, false);
     }
 
     pub fn checkpoint(self: *SessionStore, session: *Session) void {
         _ = self;
-        session.tree.markCheckpoint();
+        const head = session.tree.head_id orelse return;
+        _ = session.tree.append(head, &.{}, true) catch {};
     }
 
     pub fn recordActiveGame(self: *SessionStore, session: *Session, game_id: []const u8) Allocator.Error!void {
@@ -122,16 +131,22 @@ pub const SessionStore = struct {
         reader_id: []const u8,
         allocator: Allocator,
     ) Allocator.Error![]ports.ChatTurn {
-        const path = try session.tree.activePath(allocator);
+        const path = session.tree.viewHead(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return allocator.alloc(ports.ChatTurn, 0),
+        };
         defer allocator.free(path);
         var collected: std.ArrayList(ports.ChatTurn) = .empty;
         errdefer collected.deinit(allocator);
-        for (path) |id| {
-            const node = findNode(&session.tree, id) orelse continue;
-            for (node.entries.items) |entry| {
-                if (!visibleTo(entry, reader_id)) continue;
-                try collected.append(allocator, .{ .role = entry.role, .content = entry.text });
-            }
+        for (path) |entry| {
+            if (!visibleTo(entry, reader_id)) continue;
+            try collected.append(allocator, .{
+                .role = switch (entry.role) {
+                    .user => .user,
+                    .assistant => .assistant,
+                },
+                .content = entry.text,
+            });
         }
         const window: usize = self.defaults.compress_context_turns;
         if (collected.items.len > window) {
@@ -145,7 +160,10 @@ pub const SessionStore = struct {
 
     pub fn appendDeliberation(self: *SessionStore, session: *Session, text: []const u8) history.Error!void {
         _ = self;
-        _ = try session.tree.append(.gm, "", .assistant, text, false);
+        if (text.len == 0) return;
+        _ = try session.tree.append(session.tree.head_id, &.{
+            .{ .visibility = .gm, .role = .assistant, .text = text },
+        }, false);
     }
 
     pub fn encodeChannels(self: *SessionStore, allocator: Allocator) Allocator.Error![]u8 {
@@ -177,43 +195,39 @@ pub const SessionStore = struct {
         }
     }
 
-    pub fn encodeHistory(self: *SessionStore, allocator: Allocator) Allocator.Error![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var it = self.sessions.iterator();
-        while (it.next()) |entry| {
-            const encoded = try entry.value_ptr.*.tree.encode(allocator, entry.value_ptr.*.key);
-            defer allocator.free(encoded);
-            try out.appendSlice(allocator, encoded);
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
     pub fn exportBiography(self: *SessionStore, session: *const Session, allocator: Allocator) Allocator.Error![]u8 {
         _ = self;
-        const path = try session.tree.activePath(allocator);
+        const path = session.tree.viewHead(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return allocator.dupe(u8, ""),
+        };
         defer allocator.free(path);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        for (path) |id| {
-            const node = findNode(&session.tree, id) orelse continue;
-            for (node.entries.items) |entry| {
-                if (entry.visibility == .gm) continue;
-                try out.appendSlice(allocator, entry.text);
-                try out.append(allocator, '\n');
-            }
+        for (path) |entry| {
+            if (entry.visibility == .gm) continue;
+            try out.appendSlice(allocator, entry.text);
+            try out.append(allocator, '\n');
         }
         return out.toOwnedSlice(allocator);
     }
 
     pub fn viewHistory(self: *SessionStore, session: *const Session, allocator: Allocator) Allocator.Error![]u8 {
         _ = self;
-        const path = try session.tree.activePath(allocator);
-        defer allocator.free(path);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        for (path) |id| {
-            const node = findNode(&session.tree, id) orelse continue;
+        var current = session.tree.head_id;
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(allocator);
+        while (current) |id| {
+            try ids.append(allocator, id);
+            const node = session.tree.get(id) catch break;
+            current = node.parent_id;
+        }
+        var i = ids.items.len;
+        while (i > 0) {
+            i -= 1;
+            const node = session.tree.get(ids.items[i]) catch continue;
             if (!node.checkpoint) continue;
             try out.print(allocator, "{d} ", .{node.id});
         }
@@ -221,6 +235,8 @@ pub const SessionStore = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// One persisted history representation: session keys, parent links,
+    /// visibility, roles, and checkpoints.
     pub fn encode(self: *SessionStore, allocator: Allocator) Allocator.Error![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -235,14 +251,27 @@ pub const SessionStore = struct {
                 try appendEscaped(allocator, &out, game_id);
                 try out.append(allocator, '\n');
             }
+            if (session.tree.head_id) |head| {
+                try out.print(allocator, "H {d} {d}\n", .{ head, @intFromBool(session.tree.paused) });
+            } else {
+                try out.print(allocator, "H - {d}\n", .{@intFromBool(session.tree.paused)});
+            }
             for (session.tree.nodes.items) |node| {
-                for (node.entries.items) |item| {
-                    const tag: []const u8 = switch (item.visibility) {
-                        .gm => "M ",
-                        .player => "P ",
-                        .public => if (item.role == .user) "U " else "A ",
-                    };
-                    try out.appendSlice(allocator, tag);
+                try out.print(allocator, "N {d} ", .{node.id});
+                if (node.parent_id) |parent| {
+                    try out.print(allocator, "{d}", .{parent});
+                } else {
+                    try out.append(allocator, '-');
+                }
+                try out.print(allocator, " {d}\n", .{@intFromBool(node.checkpoint)});
+                for (node.entries) |item| {
+                    try out.appendSlice(allocator, "E ");
+                    try out.appendSlice(allocator, @tagName(item.visibility));
+                    try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, @tagName(item.role));
+                    try out.append(allocator, ' ');
+                    try appendEscaped(allocator, &out, item.player_id);
+                    try out.append(allocator, ' ');
                     try appendEscaped(allocator, &out, item.text);
                     try out.append(allocator, '\n');
                 }
@@ -253,41 +282,131 @@ pub const SessionStore = struct {
 
     pub fn load(self: *SessionStore, bytes: []const u8) history.Error!void {
         var current: ?*Session = null;
+        var pending_parent: ?u32 = null;
+        var pending_checkpoint = false;
+        var pending_open = false;
+        var pending_head: ?[]const u8 = null;
+        var pending: std.ArrayList(history.Entry) = .empty;
+        defer pending.deinit(self.allocator);
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |text| self.allocator.free(text);
+            owned.deinit(self.allocator);
+        }
+
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (line.len < 2) continue;
-            const payload = try unescape(self.allocator, line[2..]);
-            defer self.allocator.free(payload);
             switch (line[0]) {
-                'S' => current = try self.open(payload),
-                'G' => if (current) |session| try self.recordActiveGame(session, payload),
-                'U' => if (current) |session| try self.appendUser(session, payload),
-                'A' => if (current) |session| try self.appendAssistant(session, payload),
-                'M' => if (current) |session| {
-                    _ = session.tree.append(.gm, "", .assistant, payload, false) catch |err| switch (err) {
-                        error.TooManyChildren => {},
-                        else => |e| return e,
-                    };
+                'S' => {
+                    try flushNode(current, &pending_open, pending_parent, pending_checkpoint, &pending);
+                    if (current) |session| {
+                        if (pending_head) |head| try parseHead(session, head);
+                    }
+                    pending_head = null;
+                    const payload = try unescape(self.allocator, line[2..]);
+                    defer self.allocator.free(payload);
+                    current = try self.open(payload);
                 },
-                'P' => if (current) |session| try self.appendPlayer(session, "", payload),
+                'G' => if (current) |session| {
+                    const payload = try unescape(self.allocator, line[2..]);
+                    defer self.allocator.free(payload);
+                    try self.recordActiveGame(session, payload);
+                },
+                'H' => pending_head = line[2..],
+                'N' => {
+                    try flushNode(current, &pending_open, pending_parent, pending_checkpoint, &pending);
+                    const parsed = parseNode(line[2..]) orelse continue;
+                    pending_parent = parsed.parent_id;
+                    pending_checkpoint = parsed.checkpoint;
+                    pending_open = true;
+                },
+                'E' => if (pending_open) {
+                    const entry = try parseEntry(self.allocator, line[2..], &owned);
+                    try pending.append(self.allocator, entry);
+                },
                 else => {},
             }
+        }
+        try flushNode(current, &pending_open, pending_parent, pending_checkpoint, &pending);
+        if (current) |session| {
+            if (pending_head) |head| try parseHead(session, head);
         }
     }
 };
 
-fn findNode(tree: *const history.Tree, id: u64) ?*const history.Node {
-    for (tree.nodes.items) |*node| {
-        if (node.id == id) return node;
+fn flushNode(
+    current: ?*Session,
+    pending_open: *bool,
+    parent_id: ?u32,
+    checkpoint: bool,
+    pending: *std.ArrayList(history.Entry),
+) history.Error!void {
+    if (!pending_open.*) return;
+    pending_open.* = false;
+    const session = current orelse {
+        pending.clearRetainingCapacity();
+        return;
+    };
+    _ = try session.tree.append(parent_id, pending.items, checkpoint);
+    pending.clearRetainingCapacity();
+}
+
+fn parseHead(session: *Session, payload: []const u8) history.Error!void {
+    var parts = std.mem.tokenizeScalar(u8, payload, ' ');
+    const head_text = parts.next() orelse return;
+    const paused_text = parts.next() orelse "0";
+    session.tree.paused = std.mem.eql(u8, paused_text, "1");
+    if (std.mem.eql(u8, head_text, "-")) {
+        session.tree.head_id = null;
+        return;
     }
-    return null;
+    session.tree.head_id = std.fmt.parseInt(u32, head_text, 10) catch return error.UnknownNode;
+}
+
+fn parseNode(payload: []const u8) ?struct { parent_id: ?u32, checkpoint: bool } {
+    var parts = std.mem.tokenizeScalar(u8, payload, ' ');
+    _ = parts.next() orelse return null;
+    const parent_text = parts.next() orelse return null;
+    const checkpoint_text = parts.next() orelse return null;
+    const parent_id: ?u32 = if (std.mem.eql(u8, parent_text, "-"))
+        null
+    else
+        std.fmt.parseInt(u32, parent_text, 10) catch return null;
+    return .{
+        .parent_id = parent_id,
+        .checkpoint = std.mem.eql(u8, checkpoint_text, "1"),
+    };
+}
+
+fn parseEntry(allocator: Allocator, payload: []const u8, owned: *std.ArrayList([]u8)) history.Error!history.Entry {
+    const vis_end = std.mem.indexOfScalar(u8, payload, ' ') orelse return error.InvalidVisibility;
+    const visibility = std.meta.stringToEnum(history.Visibility, payload[0..vis_end]) orelse return error.InvalidVisibility;
+    const rest = payload[vis_end + 1 ..];
+    const role_end = std.mem.indexOfScalar(u8, rest, ' ') orelse return error.InvalidVisibility;
+    const role = std.meta.stringToEnum(history.Entry.Role, rest[0..role_end]) orelse return error.InvalidVisibility;
+    const after_role = rest[role_end + 1 ..];
+    const player_end = std.mem.indexOfScalar(u8, after_role, ' ') orelse after_role.len;
+    const player_id = try unescape(allocator, after_role[0..player_end]);
+    try owned.append(allocator, player_id);
+    const text = if (player_end < after_role.len)
+        try unescape(allocator, after_role[player_end + 1 ..])
+    else
+        try allocator.dupe(u8, "");
+    try owned.append(allocator, text);
+    return .{
+        .visibility = visibility,
+        .player_id = player_id,
+        .role = role,
+        .text = text,
+    };
 }
 
 fn visibleTo(entry: history.Entry, reader_id: []const u8) bool {
     return switch (entry.visibility) {
         .public => true,
         .gm => false,
-        .player => reader_id.len == 0 or std.mem.eql(u8, entry.reader_id, reader_id),
+        .player => reader_id.len == 0 or std.mem.eql(u8, entry.player_id, reader_id),
     };
 }
 
@@ -314,6 +433,14 @@ fn unescape(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
         }
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn expectTurnsEqual(expected: []const ports.ChatTurn, actual: []const ports.ChatTurn) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |left, right| {
+        try std.testing.expectEqual(left.role, right.role);
+        try std.testing.expectEqualStrings(left.content, right.content);
+    }
 }
 
 test "C2C and group sessions use distinct keys" {
@@ -357,4 +484,78 @@ test "channel record stores the active game id" {
     const session = try store.open("group:g1");
     try store.recordActiveGame(session, "game-2");
     try std.testing.expectEqualStrings("game-2", session.active_game_id.?);
+}
+
+test "persist and reload restore parent_id and modelMessages" {
+    var store = SessionStore.init(std.testing.allocator, 12);
+    defer store.deinit();
+    const session = try store.open("c2c:user-a");
+    try store.appendUser(session, "hello");
+    try store.appendDeliberation(session, "secret plan");
+    try store.appendAssistant(session, "hi");
+    store.checkpoint(session);
+    try store.appendPlayer(session, "ada", "look around");
+
+    const before = try store.modelMessages(session, std.testing.allocator);
+    defer std.testing.allocator.free(before);
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "N ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "U ") == null);
+
+    var parent_ids: [8]?u32 = undefined;
+    const node_count = session.tree.nodeCount();
+    try std.testing.expect(node_count <= parent_ids.len);
+    for (0..node_count) |index| {
+        parent_ids[index] = (try session.tree.get(@intCast(index))).parent_id;
+    }
+    const head_before = session.tree.head_id;
+
+    var restored = SessionStore.init(std.testing.allocator, 12);
+    defer restored.deinit();
+    try restored.load(encoded);
+    const loaded = restored.sessions.get("c2c:user-a").?;
+    try std.testing.expectEqual(node_count, loaded.tree.nodeCount());
+    try std.testing.expectEqual(head_before, loaded.tree.head_id);
+    for (0..node_count) |index| {
+        const node = try loaded.tree.get(@intCast(index));
+        try std.testing.expectEqual(parent_ids[index], node.parent_id);
+    }
+    const after = try restored.modelMessages(loaded, std.testing.allocator);
+    defer std.testing.allocator.free(after);
+    try expectTurnsEqual(before, after);
+}
+
+test "GM entries stay out of player modelMessages and biography" {
+    var store = SessionStore.init(std.testing.allocator, 8);
+    defer store.deinit();
+    const session = try store.open("group:g1");
+    try store.appendUser(session, "hello");
+    try store.appendDeliberation(session, "secret plan");
+    try store.appendAssistant(session, "hi");
+    const turns = try store.modelMessages(session, std.testing.allocator);
+    defer std.testing.allocator.free(turns);
+    for (turns) |turn| try std.testing.expect(std.mem.indexOf(u8, turn.content, "secret plan") == null);
+    const bio = try store.exportBiography(session, std.testing.allocator);
+    defer std.testing.allocator.free(bio);
+    try std.testing.expect(std.mem.indexOf(u8, bio, "secret plan") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bio, "hello") != null);
+}
+
+test "an eighth child at one tree level is rejected" {
+    var store = SessionStore.init(std.testing.allocator, 8);
+    defer store.deinit();
+    const session = try store.open("c2c:user-a");
+    const root = try session.tree.append(null, &.{
+        .{ .visibility = .public, .text = "root" },
+    }, true);
+    var i: u8 = 0;
+    while (i < history.max_children) : (i += 1) {
+        _ = try session.tree.append(root, &.{
+            .{ .visibility = .public, .text = "child" },
+        }, false);
+    }
+    try std.testing.expectError(error.TooManyChildren, session.tree.append(root, &.{
+        .{ .visibility = .public, .text = "overflow" },
+    }, false));
 }

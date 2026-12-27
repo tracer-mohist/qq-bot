@@ -18,7 +18,10 @@ pub const Visibility = enum {
 pub const Entry = struct {
     visibility: Visibility,
     player_id: []const u8 = "",
+    role: Role = .user,
     text: []const u8,
+
+    pub const Role = enum { user, assistant };
 };
 
 pub const Node = struct {
@@ -67,6 +70,12 @@ pub const Tree = struct {
     pub fn get(self: Tree, id: u32) Error!Node {
         if (id >= self.nodes.items.len) return error.UnknownNode;
         return self.nodes.items[id];
+    }
+
+    pub fn isCheckpoint(self: Tree, id: u64) bool {
+        if (id > std.math.maxInt(u32)) return false;
+        const node = self.get(@intCast(id)) catch return false;
+        return node.checkpoint;
     }
 
     /// Append an immutable node that stores only the new delta entries.
@@ -189,6 +198,7 @@ pub const Tree = struct {
             stored[index] = .{
                 .visibility = entry.visibility,
                 .player_id = if (entry.player_id.len == 0) "" else try self.own(entry.player_id),
+                .role = entry.role,
                 .text = try self.own(entry.text),
             };
         }
