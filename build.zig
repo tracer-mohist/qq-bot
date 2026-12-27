@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run package tests");
     addRootTests(b, test_step, "packages/qq-api", "src/root.zig", target, optimize);
     addRootTests(b, test_step, "packages/deepseek", "src/root.zig", target, optimize);
-    addRootTests(b, test_step, "packages/bot-content", "src/root.zig", target, optimize);
+    addBotContentTests(b, test_step, bot_content);
     const trpg_core_tests = b.addTest(.{
         .root_module = trpg_core.module("trpg_core"),
     });
@@ -58,7 +58,6 @@ pub fn build(b: *std.Build) void {
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
     _ = qq_api;
     _ = deepseek;
-    _ = bot_content;
 
     const git_check_step = b.step("git-check", "Check branch, commit, and tag policy");
     const git_check_run = addRepoCheck(b, repo_check_exe, "git-check");
@@ -88,6 +87,14 @@ fn addRepoCheck(b: *std.Build, exe: *std.Build.Step.Compile, command: []const u8
     run.addArg("--root");
     run.addDirectoryArg(b.path("."));
     return run;
+}
+
+fn addBotContentTests(b: *std.Build, test_step: *std.Build.Step, bot_content: *std.Build.Dependency) void {
+    // Use the package module so `@embedFile` imports registered by bot-content stay available.
+    const tests = b.addTest(.{
+        .root_module = bot_content.module("bot_content"),
+    });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
 fn addRootTests(
