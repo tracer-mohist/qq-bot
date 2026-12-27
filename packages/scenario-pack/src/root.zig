@@ -6,7 +6,7 @@
 //! `packages/trpg-core` and `packages/narrative-engine` are not on this branch.
 //! Schema types in `schema.zig` are local stand-ins until those packages land.
 //! This package does not own the history tree, dice rolls, session store,
-//! `tool_tree`, or deliberation.
+//! `tool_tree`, or deliberation. The app loads this data and injects views.
 
 const std = @import("std");
 const schema = @import("schema.zig");
@@ -52,6 +52,11 @@ pub const lookupWorld = lookup_mod.world;
 pub const lookupLocation = lookup_mod.location;
 pub const lookupNpc = lookup_mod.npc;
 pub const lookupLore = lookup_mod.lore;
+pub const lookupWorldOf = lookup_mod.worldOf;
+pub const lookupLocationOf = lookup_mod.locationOf;
+pub const lookupNpcOf = lookup_mod.npcOf;
+pub const lookupLoreOf = lookup_mod.loreOf;
+pub const searchWorldLore = lookup_mod.searchLore;
 
 pub fn validatePack() ValidateError!void {
     return catalog.validatePack();
