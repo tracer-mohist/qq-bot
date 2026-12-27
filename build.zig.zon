@@ -12,6 +12,7 @@
         .narrative_engine = .{ .path = "packages/narrative-engine" },
         .qq_bot_app = .{ .path = "apps/qq-bot" },
         .repo_check = .{ .path = "internal/repo-check" },
+        .e2e_sim = .{ .path = "internal/e2e-sim" },
     },
     .paths = .{
         "build.zig",

@@ -11,3 +11,4 @@ packages/trpg-core
 packages/scenario-pack
 packages/narrative-engine
 internal/repo-check
+internal/e2e-sim

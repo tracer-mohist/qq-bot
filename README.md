@@ -13,7 +13,7 @@ QQ Bot written in Zig. The repository is a monorepo with a deployable applicatio
 - `packages/scenario-pack/`: built-in worlds, rulebook templates, and scenarios
 - `packages/narrative-engine/`: narrative decide/apply, per-reader context, and table codec
 - `internal/repo-check/`: private governance tool, never imported by apps or packages
-- `internal/e2e-sim/`: recognized offline harness root that lands in a later change
+- `internal/e2e-sim/`: private offline QQ and DeepSeek harness, never imported by apps or packages
 
 ## Requirements
 
