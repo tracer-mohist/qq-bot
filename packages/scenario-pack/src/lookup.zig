@@ -21,6 +21,9 @@ pub const WorldView = struct {
     title: []const u8,
 };
 
+/// Upper bound for lore ids retained on one location view.
+pub const max_location_lore_ids: usize = 32;
+
 pub const LocationView = struct {
     scenario_id: []const u8,
     id: []const u8,
@@ -28,10 +31,16 @@ pub const LocationView = struct {
     body: []const u8,
     npc_ids: []const []const u8,
     item_ids: []const []const u8,
-    lore_ids: []const []const u8,
+    lore_id_buf: [max_location_lore_ids][]const u8,
+    lore_id_count: usize,
     exits: []const schema.Exit,
     ending_id: ?[]const u8,
     gm_notes: ?[]const u8,
+
+    /// Lore ids visible to the reader that produced this view.
+    pub fn loreIds(self: *const LocationView) []const []const u8 {
+        return self.lore_id_buf[0..self.lore_id_count];
+    }
 };
 
 pub const NpcView = struct {
@@ -70,6 +79,8 @@ pub fn location(scenario_id: []const u8, location_id: []const u8, reader: Reader
 pub fn locationOf(scenario: schema.Scenario, location_id: []const u8, reader: Reader) ?LocationView {
     for (scenario.scenes) |scene| {
         if (!std.mem.eql(u8, scene.id, location_id)) continue;
+        var lore_id_buf: [max_location_lore_ids][]const u8 = @splat("");
+        const lore_id_count = copyVisibleLoreIds(catalog.world_data, scene.lore_ids, reader, &lore_id_buf);
         return .{
             .scenario_id = scenario.id,
             .id = scene.id,
@@ -77,7 +88,8 @@ pub fn locationOf(scenario: schema.Scenario, location_id: []const u8, reader: Re
             .body = scene.body,
             .npc_ids = scene.npc_ids,
             .item_ids = scene.item_ids,
-            .lore_ids = scene.lore_ids,
+            .lore_id_buf = lore_id_buf,
+            .lore_id_count = lore_id_count,
             .exits = scene.exits,
             .ending_id = scene.ending_id,
             .gm_notes = if (reader == .gm) scene.gm_notes else null,
@@ -144,6 +156,37 @@ pub fn visibleTo(visibility: schema.Visibility, reader: Reader) bool {
     };
 }
 
+fn copyVisibleLoreIds(
+    pack_world: schema.World,
+    lore_ids: []const []const u8,
+    reader: Reader,
+    out: *[max_location_lore_ids][]const u8,
+) usize {
+    var count: usize = 0;
+    for (lore_ids) |lore_id| {
+        if (!loreIdVisibleTo(pack_world, lore_id, reader)) continue;
+        if (count == out.len) break;
+        out[count] = lore_id;
+        count += 1;
+    }
+    return count;
+}
+
+fn loreIdVisibleTo(pack_world: schema.World, lore_id: []const u8, reader: Reader) bool {
+    for (pack_world.lore) |entry| {
+        if (!std.mem.eql(u8, entry.id, lore_id)) continue;
+        return visibleTo(entry.visibility, reader);
+    }
+    return false;
+}
+
+fn viewHasLoreId(view: LocationView, lore_id: []const u8) bool {
+    for (view.loreIds()) |visible_id| {
+        if (std.mem.eql(u8, visible_id, lore_id)) return true;
+    }
+    return false;
+}
+
 test "world and location lookups hide gm notes from public readers" {
     const view = world();
     try std.testing.expectEqualStrings("river-lanterns", view.id);
@@ -155,6 +198,32 @@ test "world and location lookups hide gm notes from public readers" {
     const gm_dock = location("night-ferry", "dock", .gm).?;
     try std.testing.expect(gm_dock.gm_notes != null);
     try std.testing.expect(location("night-ferry", "missing", .gm) == null);
+}
+
+test "public and player location views hide gm lore ids" {
+    const readers = [_]Reader{ .public, .player };
+    for (readers) |reader| {
+        const cabin = location("night-ferry", "cabin", reader).?;
+        try std.testing.expect(!viewHasLoreId(cabin, "missing-passenger"));
+        try std.testing.expectEqual(@as(usize, 0), cabin.loreIds().len);
+
+        const hold = location("night-ferry", "hold", reader).?;
+        try std.testing.expect(!viewHasLoreId(hold, "ferry-hold-secret"));
+        try std.testing.expectEqual(@as(usize, 0), hold.loreIds().len);
+
+        const injected_cabin = locationOf(catalog.night_ferry, "cabin", reader).?;
+        try std.testing.expect(!viewHasLoreId(injected_cabin, "missing-passenger"));
+        const injected_hold = locationOf(catalog.night_ferry, "hold", reader).?;
+        try std.testing.expect(!viewHasLoreId(injected_hold, "ferry-hold-secret"));
+    }
+
+    const public_dock = location("night-ferry", "dock", .public).?;
+    try std.testing.expect(viewHasLoreId(public_dock, "night-ferry-route"));
+
+    const gm_cabin = location("night-ferry", "cabin", .gm).?;
+    try std.testing.expect(viewHasLoreId(gm_cabin, "missing-passenger"));
+    const gm_hold = location("night-ferry", "hold", .gm).?;
+    try std.testing.expect(viewHasLoreId(gm_hold, "ferry-hold-secret"));
 }
 
 test "npc lookup hides notes unless the reader is gm" {
