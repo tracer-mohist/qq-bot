@@ -543,11 +543,13 @@ test "roll commits the persisted trpg-core game" {
     });
     defer harness.allocator.free(rolled);
     const game = harness.games.getByChannel("group:g-roll", null).?;
-    try std.testing.expectEqualStrings("rules/dice", game.rules.last_tool_name);
-    try std.testing.expectEqualStrings(rolled, game.rules.last_tool_payload);
-    const eq = std.mem.lastIndexOfScalar(u8, rolled, '=') orelse return error.TestUnexpectedResult;
-    const applied = try std.fmt.parseInt(u32, rolled[eq + 1 ..], 10);
-    try std.testing.expectEqual(applied, game.recorded_roll);
+    try std.testing.expectEqualStrings("1d20", game.rules.last_roll_expr);
+    try std.testing.expect(game.rules.last_roll != null);
+    const applied = game.rules.last_roll.?.total;
+    const expected = try std.fmt.allocPrint(harness.allocator, "{s}={d}", .{ game.rules.last_roll_expr, applied });
+    defer harness.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, rolled);
+    try std.testing.expectEqual(@as(u32, @intCast(applied)), game.recorded_roll);
 }
 
 test "group fork requires host confirmation" {

@@ -1,9 +1,8 @@
 //! Decide/apply adapter over `packages/trpg-core`.
 //!
-//! Tool intents commit only through the persisted `Game.decide` then
-//! `Game.applyEvent`. Dice and checks use the trpg-core parser, roller,
-//! and d100 polarity. The reply and `recorded_roll` come from the applied
-//! event on that persisted game.
+//! `/roll` commits only through the persisted `Game.decide` then
+//! `Game.applyEvent` using `roll_dice`. The reply and `recorded_roll`
+//! come from the applied `dice_rolled` event / `last_roll`.
 
 const std = @import("std");
 const aggregate = @import("aggregate.zig");
@@ -71,8 +70,10 @@ pub fn apply(game: ?*aggregate.Game, event: Event) void {
     const current = game orelse return;
     switch (event) {
         .rolled => |rolled| {
-            const committed = parseAppliedRoll(current.rules.last_tool_payload) orelse return;
+            const last = current.rules.last_roll orelse return;
+            const committed = rollTotal(last.total);
             if (committed != rolled.value) return;
+            if (!std.mem.eql(u8, current.rules.last_roll_expr, rolled.expr)) return;
             current.recorded_roll = committed;
         },
         .action_accepted => {},
@@ -100,22 +101,13 @@ pub fn commitRoll(
     const rules = rulesFor(store, game);
     ensurePlayable(rules, clock) catch return .{ .event = .{ .rejected = "invalid dice" } };
 
-    const rolled = trpg_core.rollDice(&rules.rng, source) catch {
-        return .{ .event = .{ .rejected = "invalid dice" } };
-    };
-    const total: u32 = if (rolled.total < 0) 0 else @intCast(rolled.total);
-    const payload = std.fmt.allocPrint(store.allocator, "{s}={d}", .{ source, total }) catch {
-        return .{ .event = .{ .rejected = "invalid dice" } };
-    };
-    defer store.allocator.free(payload);
-
-    const decision = rules.decide(.{ .propose_tool_state = .{
-        .name = "rules/dice",
-        .payload = payload,
-    } }, coreClock(clock), &rules.rng) catch {
+    const decision = rules.decide(.{ .roll_dice = source }, coreClock(clock), &rules.rng) catch {
         return .{ .event = .{ .rejected = "invalid dice" } };
     };
     defer trpg_core.session.freeResult(rules.allocator, decision);
+    if (decision.events.len == 0 or decision.events[0].body != .dice_rolled) {
+        return .{ .event = .{ .rejected = "invalid dice" } };
+    }
     rules.applyEvents(decision.events) catch return .{ .event = .{ .rejected = "invalid dice" } };
 
     const applied = appliedRoll(rules) orelse return .{ .event = .{ .rejected = "invalid dice" } };
@@ -154,6 +146,8 @@ pub fn restoreRules(
     rng_state: trpg_core.RngState,
     tool_name: []const u8,
     tool_payload: []const u8,
+    roll_expr: []const u8,
+    roll_total: ?i32,
 ) !void {
     const clock = clock_mod.Clock{ .ptr = undefined, .nowFn = zeroNow };
     try ensurePlayable(rules, clock);
@@ -171,6 +165,24 @@ pub fn restoreRules(
             .body = .{ .tool_state_committed = .{ .name = tool_name, .payload = tool_payload } },
         });
     }
+    if (roll_expr.len > 0) {
+        if (roll_total) |total| {
+            var result = std.mem.zeroes(trpg_core.Roll);
+            result.total = total;
+            try rules.applyEvent(.{
+                .at_ms = 0,
+                .body = .{ .dice_rolled = .{
+                    .expr = roll_expr,
+                    .result = result,
+                    .rng_after = rng_state,
+                } },
+            });
+        }
+    }
+}
+
+pub fn prepareRules(rules: *trpg_core.Game, clock: clock_mod.Clock) !void {
+    try ensurePlayable(rules, clock);
 }
 
 fn rulesFor(store: *aggregate.Store, game: ?*aggregate.Game) *trpg_core.Game {
@@ -209,10 +221,13 @@ fn zeroNow(_: *anyopaque) i64 {
 }
 
 fn appliedRoll(rules: *const trpg_core.Game) ?struct { expr: []const u8, value: u32 } {
-    const payload = rules.last_tool_payload;
-    const eq = std.mem.lastIndexOfScalar(u8, payload, '=') orelse return null;
-    const value = std.fmt.parseInt(u32, payload[eq + 1 ..], 10) catch return null;
-    return .{ .expr = payload[0..eq], .value = value };
+    const last = rules.last_roll orelse return null;
+    if (rules.last_roll_expr.len == 0) return null;
+    return .{ .expr = rules.last_roll_expr, .value = rollTotal(last.total) };
+}
+
+fn rollTotal(total: i32) u32 {
+    return if (total < 0) 0 else @intCast(total);
 }
 
 fn parseAppliedRoll(payload: []const u8) ?u32 {
@@ -227,10 +242,16 @@ test "decide records dice and rejects trailing garbage" {
     var clock = clock_mod.ManualClock{};
     const ok = decide(&store, null, .{ .roll = "1d20" }, clock.clock(), &rng, 80);
     try std.testing.expect(ok.event == .rolled);
-    try std.testing.expectEqualStrings("rules/dice", store.table_rules.last_tool_name);
-    try std.testing.expect(std.mem.startsWith(u8, store.table_rules.last_tool_payload, "1d20="));
+    try std.testing.expectEqualStrings("1d20", store.table_rules.last_roll_expr);
+    try std.testing.expect(store.table_rules.last_roll != null);
+    const before_phase = store.table_rules.phase;
+    const before_rng = store.table_rules.rngState();
+    const before_total = store.table_rules.last_roll.?.total;
     const bad = decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock(), &rng, 80);
     try std.testing.expect(bad.event == .rejected);
+    try std.testing.expect(store.table_rules.phase == before_phase);
+    try std.testing.expectEqual(before_rng.s, store.table_rules.rngState().s);
+    try std.testing.expectEqual(before_total, store.table_rules.last_roll.?.total);
 }
 
 test "roll reply and recorded_roll come from the persisted applied event" {
@@ -238,13 +259,20 @@ test "roll reply and recorded_roll come from the persisted applied event" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
+    try prepareRules(&game.rules, clock.clock());
+    var preview = game.rules.rng;
+    const decided = try game.rules.decide(.{ .roll_dice = "1d20" }, .{ .now_ms = 0 }, &preview);
+    defer trpg_core.session.freeResult(game.rules.allocator, decided);
+    try std.testing.expect(decided.events[0].body == .dice_rolled);
+    const expected = decided.events[0].body.dice_rolled;
     const decision = commitRoll(&store, game, "1d20", clock.clock());
     try std.testing.expect(decision.event == .rolled);
-    try std.testing.expectEqualStrings("rules/dice", game.rules.last_tool_name);
-    const applied = parseAppliedRoll(game.rules.last_tool_payload) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(applied, decision.event.rolled.value);
+    try std.testing.expectEqualStrings("1d20", game.rules.last_roll_expr);
+    try std.testing.expectEqual(expected.result.total, game.rules.last_roll.?.total);
+    try std.testing.expectEqual(rollTotal(expected.result.total), decision.event.rolled.value);
+    try std.testing.expectEqual(expected.rng_after.s, game.rules.rngState().s);
     apply(game, decision.event);
-    try std.testing.expectEqual(applied, game.recorded_roll);
+    try std.testing.expectEqual(rollTotal(expected.result.total), game.recorded_roll);
 }
 
 test "recorded_roll stays unset when persisted apply is skipped" {
@@ -253,7 +281,25 @@ test "recorded_roll stays unset when persisted apply is skipped" {
     const game = try store.start("group:g1", "lantern", "host", "gate");
     apply(game, .{ .rolled = .{ .expr = "1d20", .value = 16 } });
     try std.testing.expectEqual(@as(u32, 0), game.recorded_roll);
-    try std.testing.expectEqualStrings("", game.rules.last_tool_name);
+    try std.testing.expectEqualStrings("", game.rules.last_roll_expr);
+    try std.testing.expect(game.rules.last_roll == null);
+}
+
+test "trailing garbage rejects and changes nothing" {
+    var store = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try prepareRules(&game.rules, clock.clock());
+    const phase = game.rules.phase;
+    const rng_state = game.rules.rngState();
+    const decision = commitRoll(&store, game, "1d20xyz", clock.clock());
+    try std.testing.expect(decision.event == .rejected);
+    try std.testing.expect(game.rules.phase == phase);
+    try std.testing.expectEqual(rng_state.s, game.rules.rngState().s);
+    try std.testing.expectEqualStrings("", game.rules.last_roll_expr);
+    try std.testing.expect(game.rules.last_roll == null);
+    try std.testing.expectEqual(@as(u32, 0), game.recorded_roll);
 }
 
 test "event check uses trpg-core d100 polarity" {

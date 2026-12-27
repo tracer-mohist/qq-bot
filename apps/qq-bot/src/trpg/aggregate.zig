@@ -517,8 +517,12 @@ pub const Store = struct {
         const meta = fields.next() orelse return;
         const tool_name = try unescape(self.allocator, fields.next() orelse "");
         defer self.allocator.free(tool_name);
-        const tool_payload = try unescape(self.allocator, fields.rest());
+        const tool_payload = try unescape(self.allocator, fields.next() orelse "");
         defer self.allocator.free(tool_payload);
+        const roll_expr = try unescape(self.allocator, fields.next() orelse "");
+        defer self.allocator.free(roll_expr);
+        const roll_total_text = fields.next() orelse "";
+        const roll_total: ?i32 = if (roll_total_text.len == 0) null else std.fmt.parseInt(i32, roll_total_text, 10) catch null;
         var parts = std.mem.splitScalar(u8, meta, ' ');
         const phase = parts.next() orelse "lobby";
         var rng_state = trpg_core.RngState{ .s = .{ 0, 0, 0, 0 } };
@@ -527,7 +531,7 @@ pub const Store = struct {
         rng_state.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
         rng_state.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
         const rules = if (table) &self.table_rules else &(self.games.get(key) orelse return).rules;
-        try @import("decide.zig").restoreRules(rules, phase, rng_state, tool_name, tool_payload);
+        try @import("decide.zig").restoreRules(rules, phase, rng_state, tool_name, tool_payload, roll_expr, roll_total);
     }
 
     fn transferHostToNext(self: *Store, game: *Game) void {
@@ -606,7 +610,11 @@ fn encodeRules(
         rng.s[3],
     });
     try appendField(allocator, out, rules.last_tool_name);
-    try appendEscaped(allocator, out, rules.last_tool_payload);
+    try appendField(allocator, out, rules.last_tool_payload);
+    try appendField(allocator, out, rules.last_roll_expr);
+    if (rules.last_roll) |rolled| {
+        try out.print(allocator, "{d}", .{rolled.total});
+    }
     try out.append(allocator, '\n');
 }
 
@@ -697,4 +705,28 @@ test "round resolve commits recorded_roll through persisted trpg-core apply" {
     const eq = std.mem.lastIndexOfScalar(u8, game.rules.last_tool_payload, '=') orelse return error.TestUnexpectedResult;
     const applied = try std.fmt.parseInt(u32, game.rules.last_tool_payload[eq + 1 ..], 10);
     try std.testing.expectEqual(applied, game.recorded_roll);
+}
+
+test "roll last_roll survives snapshot restore without rerolling" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    const decision = @import("decide.zig").commitRoll(&store, game, "1d20", clock.clock());
+    try std.testing.expect(decision.event == .rolled);
+    @import("decide.zig").apply(game, decision.event);
+    const expr = try std.testing.allocator.dupe(u8, game.rules.last_roll_expr);
+    defer std.testing.allocator.free(expr);
+    const total = game.rules.last_roll.?.total;
+    const rng_state = game.rules.rngState();
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
+    defer restored.deinit();
+    try restored.load(encoded);
+    const loaded = restored.get(game.key).?;
+    try std.testing.expectEqualStrings(expr, loaded.rules.last_roll_expr);
+    try std.testing.expectEqual(total, loaded.rules.last_roll.?.total);
+    try std.testing.expectEqual(rng_state.s, loaded.rules.rngState().s);
+    try std.testing.expectEqual(game.recorded_roll, loaded.recorded_roll);
 }
