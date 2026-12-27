@@ -341,7 +341,7 @@ fn rollTool(ctx: *Context, channel_key: []const u8, expr: []const u8) ![]u8 {
     const decision = if (ctx.tools) |tools|
         try tool_tree.proposeDice(tools, ctx.games, game, expr, ctx.clock, &ctx.games.prng)
     else
-        decide_mod.decide(ctx.games, game, .{ .roll = expr }, ctx.clock, &ctx.games.prng, ctx.games.action_char_limit);
+        try decide_mod.decide(ctx.games, game, .{ .roll = expr }, ctx.clock, &ctx.games.prng, ctx.games.action_char_limit);
     decide_mod.apply(game, decision.event);
     if (ctx.event_log) |event_log| {
         _ = try event_log.append("tool_intent", expr);

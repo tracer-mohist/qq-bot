@@ -181,18 +181,18 @@ pub fn proposeDice(
     expr: []const u8,
     clock: clock_mod.Clock,
     rng: *std.Random.DefaultPrng,
-) Allocator.Error!decide_mod.Decision {
+) !decide_mod.Decision {
     try store.recordIntent(expr);
     if (game) |current| {
         if (scenario_pack.scenarioByName(engine.canonicalScenario(current.scenario_id))) |pack| {
             var session = engine.openSession(store.allocator, pack, current.scene_id) catch {
-                return decide_mod.decide(games, game, .{ .roll = expr }, clock, rng, 80);
+                return try decide_mod.decide(games, game, .{ .roll = expr }, clock, rng, 80);
             };
             defer session.deinit();
             _ = narrative_engine.tool_tree.lookup(&session, .{ .rules = .{ .dice = .{ .expr = expr } } }) catch {};
         }
     }
-    return decide_mod.decide(games, game, .{ .roll = expr }, clock, rng, 80);
+    return try decide_mod.decide(games, game, .{ .roll = expr }, clock, rng, 80);
 }
 
 test "tool tree respects the seven-child cap" {

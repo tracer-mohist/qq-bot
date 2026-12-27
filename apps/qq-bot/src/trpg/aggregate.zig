@@ -257,7 +257,7 @@ pub const Store = struct {
         const saved_last_roll = game.rules.last_roll;
         const saved_actor_len = game.rules.actor_len;
         const saved_actors = game.rules.actors;
-        errdefer {
+        self.commitResolvedRound(game, clock) catch |err| {
             game.phase = saved_phase;
             game.committed = saved_committed;
             game.recorded_roll = saved_roll;
@@ -272,10 +272,14 @@ pub const Store = struct {
             game.rules.actor_len = saved_actor_len;
             game.rules.actors = saved_actors;
             game.rules.last_roll = saved_last_roll;
-            restoreOwned(&game.rules, &game.rules.last_tool_name, saved_tool_name);
-            restoreOwned(&game.rules, &game.rules.last_tool_payload, saved_tool_payload);
-            restoreOwned(&game.rules, &game.rules.last_roll_expr, saved_roll_expr);
-        }
+            try restoreOwned(&game.rules, &game.rules.last_tool_name, saved_tool_name);
+            try restoreOwned(&game.rules, &game.rules.last_tool_payload, saved_tool_payload);
+            try restoreOwned(&game.rules, &game.rules.last_roll_expr, saved_roll_expr);
+            return err;
+        };
+    }
+
+    fn commitResolvedRound(self: *Store, game: *Game, clock: clock_mod.Clock) !void {
         try clearRecordedNarration(self.allocator, game);
         game.phase = .resolution;
         _ = try @import("decide.zig").commitRound(self, game, clock);
@@ -554,14 +558,13 @@ pub const Store = struct {
         const departed = try parseFlag(try requireField(&fields));
         try requireEnd(&fields);
         const game = self.games.get(game_id) orelse return error.CorruptGameSnapshot;
-        if (findPlayer(game, player_id) == null) {
-            if (!@import("decide.zig").characterIdOk(player_id)) return error.CorruptGameSnapshot;
-            if (game.players.items.len >= trpg_core.session.max_characters) return error.CorruptGameSnapshot;
-            try game.players.append(self.allocator, .{
-                .id = try self.allocator.dupe(u8, player_id),
-                .departed = departed,
-            });
-        }
+        if (findPlayer(game, player_id) != null) return error.CorruptGameSnapshot;
+        if (!@import("decide.zig").characterIdOk(player_id)) return error.CorruptGameSnapshot;
+        if (game.players.items.len >= trpg_core.session.max_characters) return error.CorruptGameSnapshot;
+        try game.players.append(self.allocator, .{
+            .id = try self.allocator.dupe(u8, player_id),
+            .departed = departed,
+        });
     }
 
     fn loadAction(self: *Store, line: []const u8) !void {
@@ -574,6 +577,10 @@ pub const Store = struct {
         defer self.allocator.free(text);
         try requireEnd(&fields);
         const game = self.games.get(game_id) orelse return error.CorruptGameSnapshot;
+        if (findPlayer(game, player_id) == null) return error.CorruptGameSnapshot;
+        for (game.actions.items) |action| {
+            if (std.mem.eql(u8, action.player_id, player_id)) return error.CorruptGameSnapshot;
+        }
         try game.actions.append(self.allocator, .{
             .player_id = try self.allocator.dupe(u8, player_id),
             .text = try self.allocator.dupe(u8, text),
@@ -722,13 +729,15 @@ fn clearActions(allocator: Allocator, game: *Game) void {
     game.actions.clearRetainingCapacity();
 }
 
-fn restoreOwned(rules: *trpg_core.Game, field: *[]const u8, saved: []const u8) void {
-    if (field.*.ptr == saved.ptr and field.*.len == saved.len) return;
-    const owned = rules.allocator.dupe(u8, saved) catch {
-        field.* = saved;
+fn restoreOwned(rules: *trpg_core.Game, field: *[]const u8, saved: []const u8) Allocator.Error!void {
+    if (saved.len == 0) {
+        field.* = "";
         return;
-    };
-    field.* = owned;
+    }
+    const copy = try rules.allocator.dupe(u8, saved);
+    errdefer rules.allocator.free(copy);
+    try rules.owned.append(rules.allocator, copy);
+    field.* = copy;
 }
 
 fn clearRecordedNarration(allocator: Allocator, game: *Game) Allocator.Error!void {
@@ -820,7 +829,7 @@ test "roll last_roll survives snapshot restore without rerolling" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    const decision = @import("decide.zig").commitRoll(&store, game, "1d20", clock.clock());
+    const decision = try @import("decide.zig").commitRoll(&store, game, "1d20", clock.clock());
     try std.testing.expect(decision.event == .rolled);
     @import("decide.zig").apply(game, decision.event);
     const expr = try std.testing.allocator.dupe(u8, game.rules.last_roll_expr);
@@ -982,6 +991,13 @@ test "failed resolve leaves the collecting game unchanged" {
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    try store.resolve(game, clock.clock());
+    const committed_payload = try std.testing.allocator.dupe(u8, game.rules.last_tool_payload);
+    defer std.testing.allocator.free(committed_payload);
+    const committed_name = try std.testing.allocator.dupe(u8, game.rules.last_tool_name);
+    defer std.testing.allocator.free(committed_name);
+    store.openLiveCollection(game, clock.clock());
+    _ = try store.submitAction(game, "host", "check the oil", clock.clock());
     var long_id: [65]u8 = undefined;
     @memset(&long_id, 'x');
     try game.players.append(store.allocator, .{ .id = try store.allocator.dupe(u8, &long_id) });
@@ -990,8 +1006,20 @@ test "failed resolve leaves the collecting game unchanged" {
     try std.testing.expectError(error.InvalidCharacterId, store.resolve(game, clock.clock()));
     try std.testing.expect(game.phase == phase);
     try std.testing.expect(!game.committed);
-    try std.testing.expectEqual(@as(u32, 0), game.recorded_roll);
+    try std.testing.expectEqualStrings(committed_name, game.rules.last_tool_name);
+    try std.testing.expectEqualStrings(committed_payload, game.rules.last_tool_payload);
     try std.testing.expectEqual(rng_state.s, game.rules.rngState().s);
+    var owned_payload = false;
+    for (game.rules.owned.items) |text| {
+        if (std.mem.eql(u8, text, game.rules.last_tool_payload)) owned_payload = true;
+    }
+    try std.testing.expect(owned_payload);
+
+    const bad = game.players.pop().?;
+    store.allocator.free(bad.id);
+    try store.resolve(game, clock.clock());
+    try std.testing.expect(game.committed);
+    try std.testing.expect(game.rules.last_tool_payload.len > 0);
 }
 
 fn expectCorruptSnapshot(bytes: []const u8) !void {
@@ -1028,6 +1056,21 @@ test "malformed game snapshot input is rejected" {
     try expectCorruptSnapshot("R missing-game\tlobby 1 2 3 4\t\t\t\t\n");
     try expectCorruptSnapshot("R game-1\tlobby nope 2 3 4\t\t\t\t\n");
     try expectCorruptSnapshot("R game-1\tlobby 1 2 3 4\t\t\t\tnope\n");
+    const duplicate_player = try std.fmt.allocPrint(std.testing.allocator, "{s}Y {s}\thost\t0\n", .{ encoded, game.key });
+    defer std.testing.allocator.free(duplicate_player);
+    try expectCorruptSnapshot(duplicate_player);
+    const duplicate_departed = try std.fmt.allocPrint(std.testing.allocator, "{s}Y {s}\thost\t1\n", .{ encoded, game.key });
+    defer std.testing.allocator.free(duplicate_departed);
+    try expectCorruptSnapshot(duplicate_departed);
+    const unknown_action = try std.fmt.allocPrint(std.testing.allocator, "{s}A {s}\tghost\tlook\n", .{ encoded, game.key });
+    defer std.testing.allocator.free(unknown_action);
+    try expectCorruptSnapshot(unknown_action);
+    _ = try store.submitAction(game, "host", "open the gate", clock.clock());
+    const with_action = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(with_action);
+    const duplicate_action = try std.fmt.allocPrint(std.testing.allocator, "{s}A {s}\thost\tagain\n", .{ with_action, game.key });
+    defer std.testing.allocator.free(duplicate_action);
+    try expectCorruptSnapshot(duplicate_action);
 
     const bad_deadline = try replaceOnce(encoded, "action_collection 0 60000 ", "action_collection 0 nope ");
     defer std.testing.allocator.free(bad_deadline);

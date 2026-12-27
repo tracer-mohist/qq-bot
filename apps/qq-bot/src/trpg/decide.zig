@@ -82,10 +82,10 @@ pub fn decide(
     clock: clock_mod.Clock,
     rng: *std.Random.DefaultPrng,
     action_char_limit: u32,
-) Decision {
+) !Decision {
     _ = rng;
     return switch (intent) {
-        .roll => |expr| commitRoll(store, game, expr, clock),
+        .roll => |expr| try commitRoll(store, game, expr, clock),
         .submit_action => |action| blk: {
             const current = game orelse break :blk .{ .event = .{ .rejected = "no game" } };
             if (current.paused or current.phase != .action_collection or current.committed) {
@@ -117,13 +117,16 @@ pub fn commitRoll(
     game: ?*aggregate.Game,
     expr_raw: []const u8,
     clock: clock_mod.Clock,
-) Decision {
+) !Decision {
     const expr = std.mem.trim(u8, expr_raw, " \t");
     const source = if (expr.len == 0) "1d20" else expr;
     _ = trpg_core.parseDice(source) catch return .{ .event = .{ .rejected = "invalid dice" } };
 
     if (game) |current| {
-        prepareGame(current, clock) catch return .{ .event = .{ .rejected = "invalid dice" } };
+        prepareGame(current, clock) catch |err| switch (err) {
+            error.CharacterCapacity, error.InvalidCharacterId => return err,
+            else => return .{ .event = .{ .rejected = "invalid dice" } },
+        };
     }
     const rules = rulesFor(store, game);
     if (game == null) {
@@ -415,14 +418,14 @@ test "decide records dice and rejects trailing garbage" {
     defer store.deinit();
     var rng = std.Random.DefaultPrng.init(1);
     var clock = clock_mod.ManualClock{};
-    const ok = decide(&store, null, .{ .roll = "1d20" }, clock.clock(), &rng, 80);
+    const ok = try decide(&store, null, .{ .roll = "1d20" }, clock.clock(), &rng, 80);
     try std.testing.expect(ok.event == .rolled);
     try std.testing.expectEqualStrings("1d20", store.table_rules.last_roll_expr);
     try std.testing.expect(store.table_rules.last_roll != null);
     const before_phase = store.table_rules.phase;
     const before_rng = store.table_rules.rngState();
     const before_total = store.table_rules.last_roll.?.total;
-    const bad = decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock(), &rng, 80);
+    const bad = try decide(&store, null, .{ .roll = "1d20xyz" }, clock.clock(), &rng, 80);
     try std.testing.expect(bad.event == .rejected);
     try std.testing.expect(store.table_rules.phase == before_phase);
     try std.testing.expectEqual(before_rng.s, store.table_rules.rngState().s);
@@ -440,7 +443,7 @@ test "roll reply and recorded_roll come from the persisted applied event" {
     defer trpg_core.session.freeResult(game.rules.allocator, decided);
     try std.testing.expect(decided.events[0].body == .dice_rolled);
     const expected = decided.events[0].body.dice_rolled;
-    const decision = commitRoll(&store, game, "1d20", clock.clock());
+    const decision = try commitRoll(&store, game, "1d20", clock.clock());
     try std.testing.expect(decision.event == .rolled);
     try std.testing.expectEqualStrings("1d20", game.rules.last_roll_expr);
     try std.testing.expectEqual(expected.result.total, game.rules.last_roll.?.total);
@@ -468,13 +471,24 @@ test "trailing garbage rejects and changes nothing" {
     try prepareGame(game, clock.clock());
     const phase = game.rules.phase;
     const rng_state = game.rules.rngState();
-    const decision = commitRoll(&store, game, "1d20xyz", clock.clock());
+    const decision = try commitRoll(&store, game, "1d20xyz", clock.clock());
     try std.testing.expect(decision.event == .rejected);
     try std.testing.expect(game.rules.phase == phase);
     try std.testing.expectEqual(rng_state.s, game.rules.rngState().s);
     try std.testing.expectEqualStrings("", game.rules.last_roll_expr);
     try std.testing.expect(game.rules.last_roll == null);
     try std.testing.expectEqual(@as(u32, 0), game.recorded_roll);
+}
+
+test "commitRoll propagates an invalid character id" {
+    var store = aggregate.Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    var long_id: [65]u8 = undefined;
+    @memset(&long_id, 'x');
+    try game.players.append(store.allocator, .{ .id = try store.allocator.dupe(u8, &long_id) });
+    try std.testing.expectError(error.InvalidCharacterId, commitRoll(&store, game, "1d20", clock.clock()));
 }
 
 test "round check uses the acting player and character skill" {
