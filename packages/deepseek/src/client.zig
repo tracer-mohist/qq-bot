@@ -165,10 +165,17 @@ const Impl = struct {
         var attempt: u8 = 0;
         while (true) : (attempt += 1) {
             const exchange = try self.allocator.create(Exchange);
-            errdefer self.allocator.destroy(exchange);
+            var exchange_owned = true;
+            var exchange_live = false;
+            errdefer if (exchange_owned) {
+                if (exchange_live) exchange.deinit();
+                self.allocator.destroy(exchange);
+            };
             try self.openChat(body, exchange);
+            exchange_live = true;
             if (exchange.response.head.status.class() == .success) {
                 self.timeout_io.armIdle(self.options.timeouts.idle);
+                exchange_owned = false;
                 return ChatStream.init(@ptrCast(self), exchange);
             }
 
@@ -176,6 +183,7 @@ const Impl = struct {
             defer self.allocator.free(raw.bytes);
             exchange.deinit();
             self.allocator.destroy(exchange);
+            exchange_owned = false;
 
             try self.captureFailure(raw);
             if (attempt < self.options.max_retries and types.isRetryable(self.last_failure.kind.?)) {
@@ -1321,4 +1329,25 @@ test "oversized completion body returns ResponseTooLarge" {
     try testing.expectError(error.ResponseTooLarge, client.chatCompletions(.{
         .messages = &.{.{ .role = .user, .content = "ping" }},
     }));
+}
+
+test "streamed HTTP 401 returns Unauthorized without allocator panic" {
+    var mock = try MockServer.start(testing.io, &.{.{
+        .status = .unauthorized,
+        .body = "{\"error\":{\"message\":\"bad key\"}}",
+    }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_retries = 0 });
+    defer client.deinit();
+
+    try testing.expectError(error.Unauthorized, client.chatCompletionsStream(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expectEqual(@as(u16, 401), client.lastFailure().status);
+    try testing.expectEqual(types.FailureKind.unauthorized, client.lastFailure().kind.?);
+    try testing.expectEqual(@as(usize, 1), mock.handled.load(.seq_cst));
 }
