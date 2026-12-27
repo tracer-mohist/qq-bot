@@ -13,5 +13,6 @@ EDGES
 - keep leaf packages free of cross-dependencies
 - isolate `internal/repo-check` from runtime code in both directions
 - forbid runtime code from depending on `internal/e2e-sim`
+- treat `@import` of another package tree, a foreign module name, or a `build.zig` path into another root as a dependency edge
 
 ---

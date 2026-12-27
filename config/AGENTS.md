@@ -9,7 +9,7 @@ PURPOSE
 FILES
 - `root.list` names package roots that currently exist
 - `policy.zon` is the authoritative governance policy
-- `projection.zon` declares source-to-view mappings
+- `projection.zon` declares source-to-view mappings, including bot-content `Key` to `prompts/` and `copy/`
 
 ROOTS
 - a root is a distributable package or module, not any directory

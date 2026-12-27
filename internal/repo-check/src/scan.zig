@@ -360,6 +360,44 @@ test "secret scanner reports kind without echoing values" {
     try std.testing.expect(containsSecret(clean) == null);
 }
 
+test "secret scanner reports sk- tokens and APP_SECRET assignments" {
+    var token_buf: [64]u8 = undefined;
+    const token = try std.fmt.bufPrint(&token_buf, "{s}{s}", .{ "sk-", "abcdefghijklmnopqrstuvwx" });
+    try std.testing.expectEqualStrings("deepseek-key", containsSecret(token).?);
+
+    var assign_buf: [64]u8 = undefined;
+    const assignment = try std.fmt.bufPrint(&assign_buf, "{s}={s}", .{ "QQ_BOT_APP_SECRET", "abcdefgh" });
+    try std.testing.expectEqualStrings("qq-app-secret", containsSecret(assignment).?);
+
+    const short = try std.fmt.bufPrint(&token_buf, "{s}{s}", .{ "sk-", "short" });
+    try std.testing.expect(containsSecret(short) == null);
+}
+
+test "secret walk reports env files without echoing values" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var buf: [64]u8 = undefined;
+    const assignment = try std.fmt.bufPrint(&buf, "{s}={s}\n", .{ "APP_SECRET", "abcdefgh" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = assignment });
+
+    var findings: std.ArrayList(text.Finding) = .empty;
+    defer {
+        for (findings.items) |finding| {
+            gpa.free(finding.path);
+            gpa.free(finding.message);
+        }
+        findings.deinit(gpa);
+    }
+    try checkSecrets(io, tmp.dir, gpa, &findings);
+    try std.testing.expectEqual(@as(usize, 1), findings.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, findings.items[0].message, "qq-app-secret") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findings.items[0].message, "abcdefgh") == null);
+    try std.testing.expect(std.mem.indexOf(u8, findings.items[0].path, ".env") != null);
+}
+
 test "kebab helper" {
     try std.testing.expect(isKebab("toolchain-version"));
     try std.testing.expect(!isKebab("Bad_Name"));

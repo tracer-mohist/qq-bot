@@ -8,6 +8,11 @@ const text = @import("text.zig");
 
 const max_parent_steps = 20;
 
+const ModuleName = struct {
+    name: []const u8,
+    root: []const u8,
+};
+
 pub fn checkDag(
     io: Io,
     root: Dir,
@@ -25,6 +30,13 @@ pub fn checkDag(
         edges.deinit(gpa);
     }
 
+    var modules: std.ArrayList(ModuleName) = .empty;
+    defer {
+        for (modules.items) |module| gpa.free(module.name);
+        modules.deinit(gpa);
+    }
+    try collectModuleNames(io, root, gpa, pol, &modules);
+
     for (roots) |pkg| {
         const zon_path = try fs.join(gpa, &.{ pkg, "build.zig.zon" });
         defer gpa.free(zon_path);
@@ -33,6 +45,7 @@ pub fn checkDag(
             continue;
         }
         try collectPathDeps(io, root, gpa, pkg, zon_path, &edges, findings);
+        try collectSourceEdges(io, root, gpa, pkg, pol, modules.items, &edges, findings);
     }
 
     for (edges.items) |edge| {
@@ -76,10 +89,8 @@ fn collectPathDeps(
         for (deps.ast.fields) |dep_field| {
             if (try dependencyPath(tree, dep_field)) |rel| {
                 const resolved = try resolveDep(gpa, pkg, rel);
-                try edges.append(gpa, .{
-                    .from = try gpa.dupe(u8, pkg),
-                    .to = resolved,
-                });
+                defer gpa.free(resolved);
+                try appendEdge(gpa, edges, pkg, resolved);
             }
         }
     }
@@ -131,6 +142,182 @@ fn normalizeRel(gpa: Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.path.join(gpa, parts.items);
 }
 
+fn appendEdge(gpa: Allocator, edges: *std.ArrayList(policy.Edge), from: []const u8, to: []const u8) !void {
+    for (edges.items) |edge| {
+        if (std.mem.eql(u8, edge.from, from) and std.mem.eql(u8, edge.to, to)) return;
+    }
+    try edges.append(gpa, .{
+        .from = try gpa.dupe(u8, from),
+        .to = try gpa.dupe(u8, to),
+    });
+}
+
+fn collectModuleNames(
+    io: Io,
+    root: Dir,
+    gpa: Allocator,
+    pol: policy.Policy,
+    modules: *std.ArrayList(ModuleName),
+) !void {
+    for (pol.recognized_roots) |pkg| {
+        const hyphen_name = try hyphenToUnderscore(gpa, std.Io.Dir.path.basename(pkg));
+        try modules.append(gpa, .{ .name = hyphen_name, .root = pkg });
+        const zon_path = try fs.join(gpa, &.{ pkg, "build.zig.zon" });
+        defer gpa.free(zon_path);
+        if (!fs.exists(io, root, zon_path)) continue;
+        if (try zonPackageName(io, root, gpa, zon_path)) |zon_name| {
+            if (!std.mem.eql(u8, zon_name, hyphen_name)) {
+                try modules.append(gpa, .{ .name = zon_name, .root = pkg });
+            } else {
+                gpa.free(zon_name);
+            }
+        }
+        const basename = std.Io.Dir.path.basename(pkg);
+        if (!std.mem.eql(u8, basename, hyphen_name)) {
+            try modules.append(gpa, .{ .name = try gpa.dupe(u8, basename), .root = pkg });
+        }
+    }
+}
+
+fn hyphenToUnderscore(gpa: Allocator, name: []const u8) ![]u8 {
+    const out = try gpa.dupe(u8, name);
+    for (out) |*c| {
+        if (c.* == '-') c.* = '_';
+    }
+    return out;
+}
+
+fn zonPackageName(io: Io, root: Dir, gpa: Allocator, zon_path: []const u8) !?[]u8 {
+    const source = try fs.readFileAlloc(io, root, zon_path, gpa);
+    defer gpa.free(source);
+    const needle = ".name = .";
+    const idx = std.mem.indexOf(u8, source, needle) orelse return null;
+    const rest = source[idx + needle.len ..];
+    var end: usize = 0;
+    while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
+    if (end == 0) return null;
+    return try gpa.dupe(u8, rest[0..end]);
+}
+
+fn collectSourceEdges(
+    io: Io,
+    repo: Dir,
+    gpa: Allocator,
+    pkg: []const u8,
+    pol: policy.Policy,
+    modules: []const ModuleName,
+    edges: *std.ArrayList(policy.Edge),
+    findings: *std.ArrayList(text.Finding),
+) !void {
+    var pkg_dir = repo.openDir(io, pkg, .{ .iterate = true }) catch return;
+    defer pkg_dir.close(io);
+    var walker = try pkg_dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (fs.shouldSkipName(entry.basename)) {
+            if (entry.kind == .directory) walker.leave(io);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const repo_path = try fs.join(gpa, &.{ pkg, entry.path });
+        defer gpa.free(repo_path);
+        try collectFileEdges(io, repo, gpa, pkg, repo_path, entry.path, pol, modules, edges, findings);
+    }
+}
+
+fn collectFileEdges(
+    io: Io,
+    repo: Dir,
+    gpa: Allocator,
+    pkg: []const u8,
+    repo_path: []const u8,
+    pkg_rel: []const u8,
+    pol: policy.Policy,
+    modules: []const ModuleName,
+    edges: *std.ArrayList(policy.Edge),
+    findings: *std.ArrayList(text.Finding),
+) !void {
+    const source = try fs.readFileAllocZ(io, repo, repo_path, gpa);
+    defer gpa.free(source);
+    var tree = try std.zig.Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    if (tree.errors.len > 0) {
+        try text.addFinding(gpa, findings, repo_path, "zig parse failed");
+        return;
+    }
+
+    const file_dir = std.Io.Dir.path.dirname(repo_path) orelse pkg;
+    const is_build = std.mem.eql(u8, std.Io.Dir.path.basename(pkg_rel), "build.zig");
+
+    var node_index: u32 = 0;
+    while (node_index < tree.nodes.len) : (node_index += 1) {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(node_index));
+        var buf: [2]std.zig.Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buf, node) orelse continue;
+        const builtin = tree.tokenSlice(tree.nodeMainToken(node));
+        if (!std.mem.eql(u8, builtin, "@import")) continue;
+        if (params.len != 1) continue;
+        const arg = params[0];
+        if (tree.nodeTag(arg) != .string_literal) continue;
+        const imported = unquote(tree.tokenSlice(tree.nodeMainToken(arg)));
+        if (isBuiltinModule(imported)) continue;
+        if (isPathImport(imported)) {
+            const resolved = try resolveDep(gpa, file_dir, imported);
+            defer gpa.free(resolved);
+            if (owningRoot(pol.recognized_roots, resolved)) |other| {
+                if (!std.mem.eql(u8, other, pkg)) try appendEdge(gpa, edges, pkg, other);
+            }
+            continue;
+        }
+        if (moduleRoot(modules, imported)) |other| {
+            if (!std.mem.eql(u8, other, pkg)) try appendEdge(gpa, edges, pkg, other);
+        }
+    }
+
+    if (!is_build) return;
+    var token_index: std.zig.Ast.TokenIndex = 0;
+    while (token_index < tree.tokens.len) : (token_index += 1) {
+        if (tree.tokenTag(token_index) != .string_literal) continue;
+        const literal = unquote(tree.tokenSlice(token_index));
+        if (std.mem.indexOfScalar(u8, literal, '/') == null and !std.mem.startsWith(u8, literal, "..")) continue;
+        const resolved = try resolveDep(gpa, pkg, literal);
+        defer gpa.free(resolved);
+        if (owningRoot(pol.recognized_roots, resolved)) |other| {
+            if (!std.mem.eql(u8, other, pkg)) try appendEdge(gpa, edges, pkg, other);
+        }
+    }
+}
+
+fn isBuiltinModule(name: []const u8) bool {
+    return std.mem.eql(u8, name, "std") or
+        std.mem.eql(u8, name, "builtin") or
+        std.mem.eql(u8, name, "root");
+}
+
+fn isPathImport(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".zig") or std.mem.indexOfScalar(u8, name, '/') != null;
+}
+
+fn moduleRoot(modules: []const ModuleName, name: []const u8) ?[]const u8 {
+    for (modules) |module| {
+        if (std.mem.eql(u8, module.name, name)) return module.root;
+    }
+    return null;
+}
+
+fn owningRoot(roots: []const []const u8, path: []const u8) ?[]const u8 {
+    var matched: ?[]const u8 = null;
+    for (roots) |root| {
+        if (std.mem.eql(u8, path, root) or
+            (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/'))
+        {
+            if (matched == null or root.len > matched.?.len) matched = root;
+        }
+    }
+    return matched;
+}
+
 fn edgeAllowed(pol: policy.Policy, edge: policy.Edge) bool {
     for (pol.allowed_edges) |allowed| {
         if (std.mem.eql(u8, allowed.from, edge.from) and std.mem.eql(u8, allowed.to, edge.to)) return true;
@@ -143,8 +330,8 @@ fn hasCycle(gpa: Allocator, roots: [][]const u8, edges: []const policy.Edge) !bo
     defer gpa.free(remaining);
     @memset(remaining, 0);
     for (edges) |edge| {
+        if (indexOfRoot(roots, edge.from) == null or indexOfRoot(roots, edge.to) == null) continue;
         if (indexOfRoot(roots, edge.to)) |idx| remaining[idx] += 1;
-        if (indexOfRoot(roots, edge.from) == null or indexOfRoot(roots, edge.to) == null) return true;
     }
     var progressed = true;
     var seen: usize = 0;
@@ -390,4 +577,113 @@ test "allowed dag has no cycle" {
         .{ .from = "apps/qq-bot", .to = "packages/qq-api" },
     };
     try std.testing.expect(!try hasCycle(std.testing.allocator, &roots, &edges));
+}
+
+test "checkDag reports a forbidden leaf-to-leaf zon edge" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeLeafPackage(io, tmp.dir, "packages/qq-api",
+        \\.{
+        \\    .name = .qq_api,
+        \\    .dependencies = .{
+        \\        .deepseek = .{ .path = "../deepseek" },
+        \\    },
+        \\}
+        \\
+    , "pub const package_name = \"qq-api\";\n");
+    try writeLeafPackage(io, tmp.dir, "packages/deepseek",
+        \\.{
+        \\    .name = .deepseek,
+        \\    .dependencies = .{},
+        \\}
+        \\
+    , "pub const package_name = \"deepseek\";\n");
+
+    var roots = [_][]const u8{ "packages/qq-api", "packages/deepseek" };
+    const recognized = [_][]const u8{ "packages/qq-api", "packages/deepseek" };
+    const pol = testPolicy(&recognized, &.{});
+    var findings: std.ArrayList(text.Finding) = .empty;
+    defer freeTestFindings(gpa, &findings);
+    try checkDag(io, tmp.dir, gpa, &roots, pol, &findings);
+    try std.testing.expect(hasFinding(findings.items, "disallowed dependency edge to packages/deepseek"));
+}
+
+test "checkDag reports a leaf path import across packages" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeLeafPackage(io, tmp.dir, "packages/qq-api",
+        \\.{
+        \\    .name = .qq_api,
+        \\    .dependencies = .{},
+        \\}
+        \\
+    ,
+        \\const other = @import("../../deepseek/src/root.zig");
+        \\pub const package_name = other.package_name;
+        \\
+    );
+    try writeLeafPackage(io, tmp.dir, "packages/deepseek",
+        \\.{
+        \\    .name = .deepseek,
+        \\    .dependencies = .{},
+        \\}
+        \\
+    , "pub const package_name = \"deepseek\";\n");
+
+    var roots = [_][]const u8{ "packages/qq-api", "packages/deepseek" };
+    const recognized = [_][]const u8{ "packages/qq-api", "packages/deepseek" };
+    const pol = testPolicy(&recognized, &.{});
+    var findings: std.ArrayList(text.Finding) = .empty;
+    defer freeTestFindings(gpa, &findings);
+    try checkDag(io, tmp.dir, gpa, &roots, pol, &findings);
+    try std.testing.expect(hasFinding(findings.items, "disallowed dependency edge to packages/deepseek"));
+}
+
+fn testPolicy(recognized: []const []const u8, edges: []const policy.Edge) policy.Policy {
+    return .{
+        .zig_version = "0.17.1",
+        .fanout_review = 7,
+        .fanout_limit = 9,
+        .max_depth = 8,
+        .count_hidden = false,
+        .long_copy_min = 80,
+        .commit_types = &.{},
+        .branch_exact = &.{},
+        .branch_prefixes = &.{},
+        .tag_prefix = "v",
+        .runtime_copy_roots = &.{},
+        .recognized_roots = recognized,
+        .allowed_edges = edges,
+    };
+}
+
+fn writeLeafPackage(io: Io, dir: Dir, pkg: []const u8, zon: []const u8, root_zig: []const u8) !void {
+    const src = try fs.join(std.testing.allocator, &.{ pkg, "src" });
+    defer std.testing.allocator.free(src);
+    try dir.createDirPath(io, src);
+    const zon_path = try fs.join(std.testing.allocator, &.{ pkg, "build.zig.zon" });
+    defer std.testing.allocator.free(zon_path);
+    try dir.writeFile(io, .{ .sub_path = zon_path, .data = zon });
+    const root_path = try fs.join(std.testing.allocator, &.{ pkg, "src/root.zig" });
+    defer std.testing.allocator.free(root_path);
+    try dir.writeFile(io, .{ .sub_path = root_path, .data = root_zig });
+}
+
+fn hasFinding(findings: []const text.Finding, needle: []const u8) bool {
+    for (findings) |finding| {
+        if (std.mem.indexOf(u8, finding.message, needle) != null) return true;
+    }
+    return false;
+}
+
+fn freeTestFindings(gpa: Allocator, findings: *std.ArrayList(text.Finding)) void {
+    for (findings.items) |finding| {
+        gpa.free(finding.path);
+        gpa.free(finding.message);
+    }
+    findings.deinit(gpa);
 }

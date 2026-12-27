@@ -36,5 +36,11 @@
             .view = "AGENTS.md",
             .kind = "root_agents_pointer",
         },
+        .{
+            .id = "bot-content-keys",
+            .source = "packages/bot-content/src/catalog.zig",
+            .view = "packages/bot-content",
+            .kind = "content_keys",
+        },
     },
 }

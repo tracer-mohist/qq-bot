@@ -13,6 +13,8 @@ The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the ro
 
 Present package roots are listed in `config/root.list`. Recognized roots, including roots that have not landed yet, are declared in `config/policy.zon`. Governance policy is in `config/policy.zon`. Projection mappings are in `config/projection.zon`.
 
+`zig build check` reads package `build.zig.zon` path dependencies and also scans `@import` paths, module names, and `build.zig` path strings so a leaf package cannot reach another package tree without a declared edge. When `packages/bot-content` publishes `src/catalog.zig`, the checker treats `Key` as the source of truth for files under `prompts/` and `copy/`.
+
 ## Toolchain
 
 Install Zig 0.17.1. The exact version is recorded in `.zig-version`.
