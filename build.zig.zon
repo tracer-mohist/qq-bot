@@ -1,0 +1,19 @@
+.{
+    .name = .qq_bot,
+    .version = "0.0.0",
+    .fingerprint = 0xd83e744fa7b971d1, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .qq_api = .{ .path = "packages/qq-api" },
+        .deepseek = .{ .path = "packages/deepseek" },
+        .bot_content = .{ .path = "packages/bot-content" },
+        .qq_bot_app = .{ .path = "apps/qq-bot" },
+        .repo_check = .{ .path = "internal/repo-check" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "LICENSE",
+        "README.md",
+    },
+}

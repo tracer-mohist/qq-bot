@@ -1,0 +1,6 @@
+#!/bin/sh
+# thin shim: validate the commit message file
+set -eu
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+exec zig build commit-msg -- "$1"

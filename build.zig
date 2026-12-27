@@ -1,0 +1,95 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const qq_api = b.dependency("qq_api", .{ .target = target, .optimize = optimize });
+    const deepseek = b.dependency("deepseek", .{ .target = target, .optimize = optimize });
+    const bot_content = b.dependency("bot_content", .{ .target = target, .optimize = optimize });
+    const qq_bot_app = b.dependency("qq_bot_app", .{ .target = target, .optimize = optimize });
+    const repo_check = b.dependency("repo_check", .{ .target = target, .optimize = optimize });
+
+    const qq_bot_exe = qq_bot_app.artifact("qq-bot");
+    b.installArtifact(qq_bot_exe);
+
+    const repo_check_exe = repo_check.artifact("repo-check");
+
+    const fmt_paths = [_][]const u8{
+        "build.zig",
+        "apps/qq-bot",
+        "packages/qq-api",
+        "packages/deepseek",
+        "packages/bot-content",
+        "internal/repo-check",
+    };
+
+    const fmt_step = b.step("fmt", "Format Zig sources");
+    const fmt = b.addFmt(.{ .paths = b.pathList(&fmt_paths) });
+    fmt_step.dependOn(&fmt.step);
+
+    const fmt_check_step = b.step("fmt-check", "Check Zig source formatting");
+    const fmt_check = b.addFmt(.{ .paths = b.pathList(&fmt_paths), .check = true });
+    fmt_check_step.dependOn(&fmt_check.step);
+
+    const lint_step = b.step("lint", "Run repository lint and policy checks");
+    const lint_run = addRepoCheck(b, repo_check_exe, "lint");
+    lint_step.dependOn(&lint_run.step);
+
+    const test_step = b.step("test", "Run package tests");
+    addRootTests(b, test_step, "packages/qq-api", "src/root.zig", target, optimize);
+    addRootTests(b, test_step, "packages/deepseek", "src/root.zig", target, optimize);
+    addRootTests(b, test_step, "packages/bot-content", "src/root.zig", target, optimize);
+    addRootTests(b, test_step, "apps/qq-bot", "src/main.zig", target, optimize);
+    addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
+    _ = qq_api;
+    _ = deepseek;
+    _ = bot_content;
+
+    const git_check_step = b.step("git-check", "Check branch, commit, and tag policy");
+    const git_check_run = addRepoCheck(b, repo_check_exe, "git-check");
+    git_check_step.dependOn(&git_check_run.step);
+
+    const commit_msg_step = b.step("commit-msg", "Check a commit message file");
+    const commit_msg_run = addRepoCheck(b, repo_check_exe, "commit-msg");
+    commit_msg_run.addPassthruArgs();
+    commit_msg_step.dependOn(&commit_msg_run.step);
+
+    const hooks_step = b.step("hooks-install", "Install Git hook shims via core.hooksPath");
+    const hooks_run = addRepoCheck(b, repo_check_exe, "hooks-install");
+    hooks_step.dependOn(&hooks_run.step);
+
+    const check_step = b.step("check", "Run the unified local and CI gate");
+    check_step.dependOn(fmt_check_step);
+    check_step.dependOn(lint_step);
+    check_step.dependOn(test_step);
+    check_step.dependOn(git_check_step);
+}
+
+fn addRepoCheck(b: *std.Build, exe: *std.Build.Step.Compile, command: []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(exe);
+    run.has_side_effects = true;
+    run.setCwd(b.path("."));
+    run.addArg(command);
+    run.addArg("--root");
+    run.addDirectoryArg(b.path("."));
+    return run;
+}
+
+fn addRootTests(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    root_dir: []const u8,
+    root_source: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) void {
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(b.pathJoin(&.{ root_dir, root_source })),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+}

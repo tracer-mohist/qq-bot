@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Contributing guide
+    url: https://github.com/tracer-mohist/qq-bot/blob/main/CONTRIBUTING.md
+    about: Issue, Pull Request, and commit norms.
+  - name: Development docs
+    url: https://github.com/tracer-mohist/qq-bot/blob/main/docs/development.md
+    about: Current development workflow and verification.
+  - name: Security vulnerability
+    url: https://github.com/tracer-mohist/qq-bot/security/advisories/new
+    about: Report security issues privately. Do not open a public issue.

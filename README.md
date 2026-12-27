@@ -1,2 +1,37 @@
 # qq-bot
-QQ Bot in Zig (monorepo, DeepSeek API)
+
+QQ Bot written in Zig. The repository is a monorepo. Runtime applications and libraries are reserved for later work. The current tree provides workspace orchestration and repository governance.
+
+## Status
+
+Phase 1 is in place: root build orchestration, package roots, and `internal/repo-check`. The QQ API client, DeepSeek client, runtime content, and bot application are stubs.
+
+## Layout
+
+- `apps/qq-bot/`: deployable QQ Bot application
+- `packages/qq-api/`, `packages/deepseek/`, `packages/bot-content/`: reusable libraries
+- `internal/repo-check/`: private governance tool, never imported by apps or packages
+
+## Requirements
+
+- Zig 0.17.1, as recorded in [`.zig-version`](.zig-version)
+
+## Verify
+
+```sh
+zig build check
+```
+
+`zig build --help` lists the workspace steps. Do not copy that list into other documents.
+
+## Documentation
+
+- [docs/README.md](docs/README.md) indexes the developer documents
+- [docs/development.md](docs/development.md) describes the current development workflow
+- [CONTRIBUTING.md](CONTRIBUTING.md) describes Issues, Pull Requests, and commits
+
+## License
+
+The qq-bot project is licensed under the MIT License. See [LICENSE](LICENSE).
+
+Third-party and dependency license texts belong in [`LICENSES/`](LICENSES/) in SPDX/REUSE style. That directory currently holds no third-party texts.

@@ -1,0 +1,6 @@
+#!/bin/sh
+# thin shim: run the unified gate before push
+set -eu
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+exec zig build check

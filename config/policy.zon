@@ -1,0 +1,43 @@
+.{
+    .zig_version = "0.17.1",
+    .fanout_review = 7,
+    .fanout_limit = 9,
+    .max_depth = 8,
+    .count_hidden = false,
+    .long_copy_min = 80,
+    .commit_types = .{
+        "feat",
+        "fix",
+        "docs",
+        "style",
+        "refactor",
+        "perf",
+        "test",
+        "build",
+        "ci",
+        "chore",
+        "revert",
+    },
+    .branch_exact = .{
+        "main",
+    },
+    .branch_prefixes = .{
+        "cursor/",
+        "feature/",
+        "hotfix/",
+        "perf/",
+        "issue/",
+        "discussion/",
+    },
+    .tag_prefix = "v",
+    .runtime_copy_roots = .{
+        "packages/qq-api",
+        "packages/deepseek",
+        "apps/qq-bot",
+    },
+    .allowed_edges = .{
+        .{ .from = "apps/qq-bot", .to = "packages/qq-api" },
+        .{ .from = "apps/qq-bot", .to = "packages/deepseek" },
+        .{ .from = "apps/qq-bot", .to = "packages/bot-content" },
+    },
+}

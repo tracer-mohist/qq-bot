@@ -1,0 +1,47 @@
+name: Bug
+description: Report an observable deviation between actual and expected behavior.
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An Issue records an engineering proposition: observed incorrect
+        behavior, the expected state, and verifiable acceptance criteria.
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What behavior should hold?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What behavior was observed?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable and verifiable conditions that show the deviation is resolved.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Observations
+      description: Environment, commands, and reproduction evidence. Keep assumptions distinct.
+    validations:
+      required: true
+  - type: textarea
+    id: unknowns
+    attributes:
+      label: Unknowns
+      description: Information that is not yet known.
+    validations:
+      required: false
