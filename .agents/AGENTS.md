@@ -22,6 +22,7 @@ LAYOUT
 
 RUNTIME
 - keep prompts, personas, and QQ user copy in `packages/bot-content/`
+- keep scenario, rulebook, and lore player text in `packages/scenario-pack/content/`
 - keep credentials in the environment
 
 ---

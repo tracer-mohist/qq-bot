@@ -2,7 +2,7 @@
 
 ## Current state
 
-The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the root `build.zig`. Governance checks live in `internal/repo-check`. `packages/trpg-core` provides the deterministic TRPG rules engine. `packages/bot-content` holds runtime prompts and QQ user copy. The roots `apps/qq-bot`, `packages/qq-api`, and `packages/deepseek` remain stubs. Governance still recognizes `packages/narrative-engine`, `packages/scenario-pack`, and `internal/e2e-sim` before those directories land.
+The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the root `build.zig`. Governance checks live in `internal/repo-check`. `packages/trpg-core` provides the deterministic TRPG rules engine. `packages/bot-content` holds runtime prompts and QQ user copy. `packages/scenario-pack` holds built-in scenario data, validation, and lexical lore search. The roots `apps/qq-bot`, `packages/qq-api`, and `packages/deepseek` remain stubs. Governance still recognizes `packages/narrative-engine` and `internal/e2e-sim` before those directories land.
 
 ## Layout
 

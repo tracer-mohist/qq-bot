@@ -8,6 +8,7 @@
         .deepseek = .{ .path = "packages/deepseek" },
         .bot_content = .{ .path = "packages/bot-content" },
         .trpg_core = .{ .path = "packages/trpg-core" },
+        .scenario_pack = .{ .path = "packages/scenario-pack" },
         .qq_bot_app = .{ .path = "apps/qq-bot" },
         .repo_check = .{ .path = "internal/repo-check" },
     },

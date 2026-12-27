@@ -1,0 +1,14 @@
+.{
+    .name = .scenario_pack,
+    .version = "0.0.0",
+    .fingerprint = 0xf713881f63dbaeb7, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "content",
+        "fixtures",
+    },
+}

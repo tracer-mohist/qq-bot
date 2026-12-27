@@ -8,4 +8,5 @@ packages/qq-api
 packages/deepseek
 packages/bot-content
 packages/trpg-core
+packages/scenario-pack
 internal/repo-check

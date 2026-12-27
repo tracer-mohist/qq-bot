@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const deepseek = b.dependency("deepseek", .{ .target = target, .optimize = optimize });
     const bot_content = b.dependency("bot_content", .{ .target = target, .optimize = optimize });
     const trpg_core = b.dependency("trpg_core", .{ .target = target, .optimize = optimize });
+    const scenario_pack = b.dependency("scenario_pack", .{ .target = target, .optimize = optimize });
     const qq_bot_app = b.dependency("qq_bot_app", .{ .target = target, .optimize = optimize });
     const repo_check = b.dependency("repo_check", .{ .target = target, .optimize = optimize });
 
@@ -23,6 +24,7 @@ pub fn build(b: *std.Build) void {
         "packages/deepseek",
         "packages/bot-content",
         "packages/trpg-core",
+        "packages/scenario-pack",
         "internal/repo-check",
     };
 
@@ -54,6 +56,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(trpg_history_tests).step);
+    addScenarioPackTests(b, test_step, scenario_pack);
     addRootTests(b, test_step, "apps/qq-bot", "src/main.zig", target, optimize);
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
     _ = qq_api;
@@ -93,6 +96,14 @@ fn addBotContentTests(b: *std.Build, test_step: *std.Build.Step, bot_content: *s
     // Use the package module so `@embedFile` imports registered by bot-content stay available.
     const tests = b.addTest(.{
         .root_module = bot_content.module("bot_content"),
+    });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn addScenarioPackTests(b: *std.Build, test_step: *std.Build.Step, scenario_pack: *std.Build.Dependency) void {
+    // Use the package module so content `.zon` imports registered by scenario-pack stay available.
+    const tests = b.addTest(.{
+        .root_module = scenario_pack.module("scenario_pack"),
     });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
