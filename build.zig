@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     const narrative_engine = b.dependency("narrative_engine", .{ .target = target, .optimize = optimize });
     const qq_bot_app = b.dependency("qq_bot_app", .{ .target = target, .optimize = optimize });
     const repo_check = b.dependency("repo_check", .{ .target = target, .optimize = optimize });
+    const e2e_sim = b.dependency("e2e_sim", .{ .target = target, .optimize = optimize });
 
     const qq_bot_exe = qq_bot_app.artifact("qq-bot");
     b.installArtifact(qq_bot_exe);
@@ -28,6 +29,7 @@ pub fn build(b: *std.Build) void {
         "packages/scenario-pack",
         "packages/narrative-engine",
         "internal/repo-check",
+        "internal/e2e-sim",
     };
 
     const fmt_step = b.step("fmt", "Format Zig sources");
@@ -62,6 +64,9 @@ pub fn build(b: *std.Build) void {
     addRootTests(b, test_step, "packages/narrative-engine", "root.zig", target, optimize);
     addAppTests(b, test_step, qq_bot_app, qq_api, deepseek, bot_content, target, optimize);
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
+    const e2e_test_step = e2e_sim.builder.top_level_steps.get("test") orelse
+        @panic("internal/e2e-sim must expose a test step");
+    test_step.dependOn(&e2e_test_step.step);
     _ = narrative_engine;
 
     const git_check_step = b.step("git-check", "Check branch, commit, and tag policy");

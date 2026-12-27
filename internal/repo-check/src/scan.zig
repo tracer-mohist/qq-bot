@@ -207,6 +207,10 @@ fn checkPackageRoot(
     var walker = try dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
+        if (fs.shouldSkipName(entry.basename)) {
+            if (entry.kind == .directory) walker.leave(io);
+            continue;
+        }
         if (entry.depth() > pol.max_depth) {
             const path = try fs.join(gpa, &.{ pkg, entry.path });
             defer gpa.free(path);

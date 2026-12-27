@@ -2,7 +2,7 @@
 
 ## Current state
 
-The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the root `build.zig`. Governance checks live in `internal/repo-check`. `packages/trpg-core` provides the deterministic TRPG rules engine. `packages/bot-content` holds runtime prompts and QQ user copy. `packages/scenario-pack` holds built-in scenario data, validation, and lexical lore search. `packages/narrative-engine` is present. `packages/qq-api` and `packages/deepseek` provide the QQ and DeepSeek clients. `apps/qq-bot` wires those libraries into the chat runtime. Governance still recognizes `internal/e2e-sim` before that directory lands.
+The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the root `build.zig`. Governance checks live in `internal/repo-check`. Offline end-to-end tests live in `internal/e2e-sim`. `packages/trpg-core` provides the deterministic TRPG rules engine. `packages/bot-content` holds runtime prompts and QQ user copy. `packages/scenario-pack` holds built-in scenario data, validation, and lexical lore search. `packages/narrative-engine` is present. `packages/qq-api` and `packages/deepseek` provide the QQ and DeepSeek clients. `apps/qq-bot` wires those libraries into the chat runtime.
 
 ## Layout
 
@@ -10,6 +10,7 @@ The repository is a Zig 0.17.1 monorepo. Workspace orchestration lives in the ro
 - `packages/` holds reusable libraries
 - `internal/` holds private repository-only modules and incubating code
 - `internal/repo-check` is never imported by `apps/` or `packages/`
+- `internal/e2e-sim` may import `apps/` and `packages/` for tests and is never imported by them
 
 Present package roots are listed in `config/root.list`. Recognized roots, including roots that have not landed yet, are declared in `config/policy.zon`. Governance policy is in `config/policy.zon`. Projection mappings are in `config/projection.zon`. Non-secret runtime defaults are in `config/runtime.zon`.
 

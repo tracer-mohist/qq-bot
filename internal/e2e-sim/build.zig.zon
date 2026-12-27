@@ -1,0 +1,17 @@
+.{
+    .name = .e2e_sim,
+    .version = "0.0.0",
+    .fingerprint = 0x1e67e6518d0d92f8, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .qq_api = .{ .path = "../../packages/qq-api" },
+        .deepseek = .{ .path = "../../packages/deepseek" },
+        .bot_content = .{ .path = "../../packages/bot-content" },
+        .qq_bot_app = .{ .path = "../../apps/qq-bot" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
