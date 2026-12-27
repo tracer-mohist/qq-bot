@@ -107,6 +107,8 @@ pub const App = struct {
     event_log: log_mod.Log,
     intents: std.ArrayList([]u8) = .empty,
     gateway: ?*live.Gateway = null,
+    webhook_server: ?*live.webhook.Server = null,
+    handler_error: ?anyerror = null,
     committed_seq: ?i64 = null,
     gateway_session: []u8 = &.{},
     chat_commits: u32 = 0,
@@ -263,6 +265,7 @@ pub const App = struct {
             gateway.last_seq = self.committed_seq;
         }
         try gateway.run();
+        if (self.handler_error) |err| return err;
     }
 
     fn runWebhook(self: *App) !void {
@@ -272,23 +275,30 @@ pub const App = struct {
             .handler = onWebhookEvent,
             .handler_ctx = self,
         }, self.runtime.webhook_bind, self.runtime.webhook_port);
+        self.webhook_server = &server;
+        defer self.webhook_server = null;
         defer server.stop();
         server.serve();
+        if (self.handler_error) |err| return err;
     }
 
     fn onGatewayEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         const message = live.inboundFromEvent(parsed) orelse return;
-        self.handleAndReply(message) catch {
+        self.handleAndReply(message) catch |err| {
             logErr(self.io, "reply failed");
+            self.handler_error = err;
+            if (self.gateway) |gateway| gateway.stop();
         };
     }
 
     fn onWebhookEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) bool {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         const message = live.inboundFromEvent(parsed) orelse return true;
-        self.handleAndReply(message) catch {
+        self.handleAndReply(message) catch |err| {
             logErr(self.io, "reply failed");
+            self.handler_error = err;
+            if (self.webhook_server) |server| server.stop();
             return false;
         };
         return true;
@@ -336,8 +346,7 @@ pub const App = struct {
         if (message.sequence) |seq| self.committed_seq = seq;
         if (self.gateway) |gateway| {
             if (gateway.session_id) |sid| {
-                if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
-                self.gateway_session = try self.allocator.dupe(u8, sid);
+                try replaceOwned(self.allocator, &self.gateway_session, sid);
             }
         }
         try self.persistNow();
@@ -466,7 +475,6 @@ pub const App = struct {
         const tools = try self.tools.encode(self.allocator);
         defer self.allocator.free(tools);
         const bytes = try persist.encodeSnapshot(self.allocator, .{
-            .prng_seed = self.runtime.prng_seed,
             .dedup = dedup,
             .sessions = sessions,
             .games = games,
@@ -508,8 +516,7 @@ pub const App = struct {
             if (loaded.snapshot.deliberation.len > 0) try self.deliberation.load(loaded.snapshot.deliberation);
             if (loaded.snapshot.tools.len > 0) try self.tools.load(loaded.snapshot.tools);
             if (loaded.snapshot.gateway_session.len > 0) {
-                if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
-                self.gateway_session = try self.allocator.dupe(u8, loaded.snapshot.gateway_session);
+                try replaceOwned(self.allocator, &self.gateway_session, loaded.snapshot.gateway_session);
             }
             if (loaded.snapshot.gateway_seq != 0) self.committed_seq = loaded.snapshot.gateway_seq;
         }
@@ -541,7 +548,7 @@ const Replay = struct {
 };
 
 fn replayDeliberation(app: *App, payload: []const u8) !void {
-    const first = std.mem.indexOfScalar(u8, payload, '\t') orelse return;
+    const first = std.mem.indexOfScalar(u8, payload, '\t') orelse return error.CorruptLog;
     const rest = payload[first + 1 ..];
     if (std.mem.indexOfScalar(u8, rest, '\t')) |second| {
         const kind = std.meta.stringToEnum(deliberation_mod.Kind, rest[0..second]) orelse .narration_plan;
@@ -594,6 +601,12 @@ fn encodeIntents(allocator: Allocator, intents: []const []u8) Allocator.Error![]
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn replaceOwned(allocator: Allocator, current: *[]u8, next: []const u8) Allocator.Error!void {
+    const owned = try allocator.dupe(u8, next);
+    if (current.len > 0) allocator.free(current.*);
+    current.* = owned;
 }
 
 fn logErr(io: Io, message: []const u8) void {
@@ -1141,4 +1154,28 @@ test "mock qq rejects a message id that was never received" {
         .group_openid = "g-mock",
         .message_id = "timeout",
     }, "nope", 1));
+}
+
+test "journal deliberation without a tab fails restore" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-delib",
+            .content = "/help",
+            .user_openid = "u1",
+            .event_id = "e-delib",
+        });
+    }
+    var log = try log_mod.Log.open(std.testing.allocator, io, dir_path, runtime.log_segment_records);
+    defer log.deinit();
+    _ = try log.append("deliberation", "missing-tab");
+    try std.testing.expectError(error.CorruptLog, App.initOffline(std.testing.allocator, io, runtime));
 }

@@ -48,9 +48,13 @@ pub const Store = struct {
 
     pub fn recordLookup(self: *Store, path: []const u8, result: []const u8) Allocator.Error!void {
         if (self.recordedLookup(path)) |_| return;
+        const owned_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned_path);
+        const owned_result = try self.allocator.dupe(u8, result);
+        errdefer self.allocator.free(owned_result);
         try self.lookups.append(self.allocator, .{
-            .path = try self.allocator.dupe(u8, path),
-            .result = try self.allocator.dupe(u8, result),
+            .path = owned_path,
+            .result = owned_result,
         });
     }
 
