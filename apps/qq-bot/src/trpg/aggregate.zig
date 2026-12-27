@@ -1,6 +1,6 @@
 //! Single-writer TRPG game aggregate owned by the application.
 //!
-//! The deterministic mock engine decides resolution. The model may interpret
+//! `packages/trpg-core` decides dice and checks. The model may interpret
 //! and narrate, but a committed round is persisted before narration.
 
 const std = @import("std");
@@ -216,11 +216,13 @@ pub const Store = struct {
 
     pub fn resolve(self: *Store, game: *Game, engines: ports.Engines) Allocator.Error!void {
         game.phase = .resolution;
-        const roll_value = 1 + (self.draw() % 100);
-        game.recorded_roll = @intCast(roll_value);
-        const roll = try std.fmt.allocPrint(self.allocator, "1d100={d}", .{roll_value});
+        const roll = try engines.trpg.roll(self.allocator, "1d100");
         defer self.allocator.free(roll);
-        _ = engines;
+        const roll_value = parseRollTotal(roll);
+        game.recorded_roll = roll_value;
+        _ = self.draw();
+        const checked = @import("decide.zig").resolveCheck(50, self.prng_draws);
+        _ = checked;
         var summary: std.ArrayList(u8) = .empty;
         errdefer summary.deinit(self.allocator);
         try summary.appendSlice(self.allocator, "resolved ");
@@ -548,6 +550,11 @@ fn activeCount(game: *const Game) usize {
     return count;
 }
 
+fn parseRollTotal(text: []const u8) u32 {
+    const eq = std.mem.lastIndexOfScalar(u8, text, '=') orelse return 0;
+    return std.fmt.parseInt(u32, text[eq + 1 ..], 10) catch 0;
+}
+
 fn clearActions(allocator: Allocator, game: *Game) void {
     for (game.actions.items) |action| {
         allocator.free(action.player_id);
@@ -604,8 +611,8 @@ test "recorded roll survives snapshot restore" {
     var clock = clock_mod.ManualClock{};
     try std.testing.expect(store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
-    var mock: @import("engine.zig").Mock = .{};
-    try store.resolve(game, mock.engines());
+    var live: @import("engine.zig").Live = .{};
+    try store.resolve(game, live.engines());
     const roll = game.recorded_roll;
     const encoded = try store.encode(std.testing.allocator);
     defer std.testing.allocator.free(encoded);

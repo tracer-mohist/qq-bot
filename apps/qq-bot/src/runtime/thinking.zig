@@ -3,11 +3,13 @@
 //! Bounded sequence: observe -> tool_lookup -> adjudication_proposal ->
 //! narration_plan. Completed nodes replay after restart. Deliberation never
 //! enters group chat, player context, or exported biographies.
+//! Stage names follow `packages/narrative-engine` deliberation.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const narrative_engine = @import("narrative_engine");
 
-pub const max_nodes_per_round: u8 = 7;
+pub const max_nodes_per_round: u8 = narrative_engine.deliberation.max_nodes;
 
 pub const Kind = enum {
     observe,

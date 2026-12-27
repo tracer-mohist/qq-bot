@@ -1,7 +1,7 @@
 //! Application ports for QQ, DeepSeek, content, and TRPG engines.
 //!
-//! Live adapters bind these ports to package APIs when those packages export
-//! the intended declarations. Tests bind local mock fixtures.
+//! Live adapters bind these ports to package APIs. Tests may still bind
+//! local mock QQ, model, and content fixtures.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -127,8 +127,7 @@ pub const NarrativeResult = struct {
     }
 };
 
-/// Intended `packages/trpg-core` surface used by the app:
-/// `roll(allocator, expr) -> []u8` and `check(skill, dc)`.
+/// `packages/trpg-core` dice surface used by the app.
 pub const TrpgCore = struct {
     ptr: *anyopaque,
     rollFn: *const fn (ptr: *anyopaque, allocator: Allocator, expr: []const u8) Allocator.Error![]u8,
@@ -138,8 +137,7 @@ pub const TrpgCore = struct {
     }
 };
 
-/// Intended `packages/scenario-pack` surface:
-/// `load(id) -> Scenario` with a start scene.
+/// `packages/scenario-pack` world and scenario lookup surface.
 pub const ScenarioPack = struct {
     ptr: *anyopaque,
     startSceneFn: *const fn (ptr: *anyopaque, scenario_id: []const u8) ?[]const u8,
@@ -154,8 +152,7 @@ pub const ScenarioPack = struct {
     }
 };
 
-/// Intended `packages/narrative-engine` surface:
-/// `advance(request) -> NarrativeResult`.
+/// `packages/narrative-engine` scene surface used by the app.
 pub const Narrative = struct {
     ptr: *anyopaque,
     advanceFn: *const fn (ptr: *anyopaque, allocator: Allocator, request: NarrativeRequest) Allocator.Error!NarrativeResult,

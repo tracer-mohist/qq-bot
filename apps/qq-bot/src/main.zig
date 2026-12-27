@@ -32,7 +32,7 @@ pub const app = @import("app.zig");
 pub const aggregate = @import("trpg/aggregate.zig");
 pub const clock = @import("runtime/clock.zig");
 pub const timers = @import("runtime/timers.zig");
-pub const trpg_mock = @import("trpg/engine.zig");
+pub const trpg_live = @import("trpg/engine.zig");
 pub const deliberation = @import("runtime/thinking.zig");
 
 test {

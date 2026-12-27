@@ -165,10 +165,11 @@ fn trpgCommand(
 }
 
 fn startGame(ctx: *Context, conv: *session_mod.Session, key: []const u8, actor: []const u8, scenario_arg: []const u8) ![]u8 {
-    const scenario_id = if (scenario_arg.len == 0) "lantern" else scenario_arg;
-    if (!ctx.engines.scenarios.known(scenario_id)) {
-        return ctx.content.render(ctx.allocator, .copy_unknown_command, scenario_id, ctx.bot_name);
+    const requested = if (scenario_arg.len == 0) "lantern-watch" else scenario_arg;
+    if (!ctx.engines.scenarios.known(requested)) {
+        return ctx.content.render(ctx.allocator, .copy_unknown_command, requested, ctx.bot_name);
     }
+    const scenario_id = @import("trpg/engine.zig").canonicalScenario(requested);
     const start = ctx.engines.scenarios.startScene(scenario_id) orelse "gate";
     const game = try ctx.games.start(key, scenario_id, actor, start);
     try ctx.sessions.recordActiveGame(conv, game.key);
@@ -277,6 +278,7 @@ fn finishRound(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game)
         const lore = try tool_tree.lookup(tools, "world/lore", game.scenario_id);
         try recordDeliberation(ctx, conv, turn_key, .tool_lookup, lore);
     }
+    try runNarrativeDeliberation(ctx, game);
     if (ctx.deliberation) |store| {
         if (store.completedKind(turn_key, .adjudication_proposal) == null) {
             try ctx.games.interpret(game, ctx.model);
@@ -374,6 +376,17 @@ fn chat(ctx: *Context, conv: *session_mod.Session, text: []const u8) ![]u8 {
     }
     try ctx.sessions.appendAssistant(conv, reply);
     return reply;
+}
+
+fn runNarrativeDeliberation(ctx: *Context, game: *aggregate.Game) !void {
+    const engine = @import("trpg/engine.zig");
+    const scenario_pack = @import("scenario_pack");
+    const narrative_engine = @import("narrative_engine");
+    const scenario = scenario_pack.scenarioByName(engine.canonicalScenario(game.scenario_id)) orelse return;
+    var session = engine.openSession(ctx.allocator, scenario, game.scene_id) catch return;
+    defer session.deinit();
+    var trace = narrative_engine.deliberation.run(&session, ctx.allocator, .{ .world = .{ .lore = .{ .key = "lantern-festival" } } }) catch return;
+    defer trace.deinit(ctx.allocator);
 }
 
 fn putPending(ctx: *Context, key: []const u8, kind: @FieldType(PendingNav, "kind"), actor: []const u8, target: []const u8) !void {
@@ -550,7 +563,7 @@ const TestHarness = struct {
     pending: std.StringHashMap(PendingNav),
     content_mock: MockContent = .{},
     model_mock: MockModel = .{},
-    trpg_mock: @import("trpg/engine.zig").Mock = .{},
+    trpg_live: @import("trpg/engine.zig").Live = .{},
     deliberation: deliberation_mod.Store,
     tools: tool_tree.Store,
     model_calls: u32 = 0,
@@ -571,7 +584,7 @@ const TestHarness = struct {
             .bot_name = "qq-bot",
             .content = self.content_mock.content(),
             .model = self.model_mock.model(),
-            .engines = self.trpg_mock.engines(),
+            .engines = self.trpg_live.engines(),
             .sessions = &self.sessions,
             .games = &self.games,
             .clock = self.clock.clock(),

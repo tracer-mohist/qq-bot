@@ -6,17 +6,14 @@ const qq_bot = @import("qq_bot");
 const qq_api = @import("qq_api");
 
 test "C2C help fixture routes through qq-api event parsing" {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     try expectFixtureReply("c2c-help.json");
 }
 
 test "group at help fixture routes through qq-api event parsing" {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     try expectFixtureReply("group-at-help.json");
 }
 
 test "qq-api C2C fixture uses the mock model" {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.c2c_message_create);
     defer parsed.deinit();
     const message = qq_bot.live.inboundFromEvent(&parsed).?;
@@ -32,7 +29,6 @@ test "qq-api C2C fixture uses the mock model" {
 }
 
 test "qq-api group fixture stays on the group conversation key" {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.group_at_message_create);
     defer parsed.deinit();
     const message = qq_bot.live.inboundFromEvent(&parsed).?;
@@ -125,7 +121,6 @@ test "C2C and group keys stay isolated for the same looking id" {
 }
 
 test "group TRPG fixture starts a lobby" {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     const raw = try readFixture(std.testing.allocator, "group-at-trpg.json");
     defer std.testing.allocator.free(raw);
     var parsed = try qq_api.parseEvent(std.testing.allocator, raw);
@@ -142,7 +137,6 @@ test "group TRPG fixture starts a lobby" {
 }
 
 test "webhook validation fixture is accepted by qq-api" {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     const secret = "DG5g3B4j9X2KOErG";
     const ts = "1725442341";
     var hex: [qq_api.sign.signature_hex_length]u8 = undefined;
@@ -161,7 +155,6 @@ test "webhook validation fixture is accepted by qq-api" {
 }
 
 fn expectFixtureReply(name: []const u8) !void {
-    if (comptime !qq_bot.live.api_ready) return error.SkipZigTest;
     const raw = try readFixture(std.testing.allocator, name);
     defer std.testing.allocator.free(raw);
     var parsed = try qq_api.parseEvent(std.testing.allocator, raw);
@@ -200,7 +193,7 @@ const Harness = struct {
     pending: std.StringHashMap(qq_bot.router.PendingNav),
     content_mock: qq_bot.router.MockContent = .{},
     model_mock: qq_bot.router.MockModel = .{},
-    trpg_mock: qq_bot.trpg_mock.Mock = .{},
+    trpg_live: qq_bot.trpg_live.Live = .{},
     deliberation: @import("qq_bot").deliberation.Store,
     model_calls: u32 = 0,
     ctx: qq_bot.router.Context = undefined,
@@ -219,7 +212,7 @@ const Harness = struct {
             .bot_name = "qq-bot",
             .content = self.content_mock.content(),
             .model = self.model_mock.model(),
-            .engines = self.trpg_mock.engines(),
+            .engines = self.trpg_live.engines(),
             .sessions = &self.sessions,
             .games = &self.games,
             .clock = self.clock.clock(),

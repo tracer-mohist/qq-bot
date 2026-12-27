@@ -7,13 +7,16 @@ pub fn build(b: *std.Build) void {
     const qq_api = b.dependency("qq_api", .{ .target = target, .optimize = optimize });
     const deepseek = b.dependency("deepseek", .{ .target = target, .optimize = optimize });
     const bot_content = b.dependency("bot_content", .{ .target = target, .optimize = optimize });
+    const trpg_core = b.dependency("trpg_core", .{ .target = target, .optimize = optimize });
+    const scenario_pack = b.dependency("scenario_pack", .{ .target = target, .optimize = optimize });
+    const narrative_engine = b.dependency("narrative_engine", .{ .target = target, .optimize = optimize });
 
     const mod = b.addModule("qq_bot", .{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    addPackageImports(mod, qq_api, deepseek, bot_content);
+    addPackageImports(mod, qq_api, deepseek, bot_content, trpg_core, scenario_pack, narrative_engine);
 
     const exe = b.addExecutable(.{
         .name = "qq-bot",
@@ -30,7 +33,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    addPackageImports(integration_mod, qq_api, deepseek, bot_content);
+    addPackageImports(integration_mod, qq_api, deepseek, bot_content, trpg_core, scenario_pack, narrative_engine);
     integration_mod.addImport("qq_bot", mod);
 
     const integration_tests = b.addTest(.{
@@ -47,8 +50,14 @@ fn addPackageImports(
     qq_api: *std.Build.Dependency,
     deepseek: *std.Build.Dependency,
     bot_content: *std.Build.Dependency,
+    trpg_core: *std.Build.Dependency,
+    scenario_pack: *std.Build.Dependency,
+    narrative_engine: *std.Build.Dependency,
 ) void {
     mod.addImport("qq_api", qq_api.module("qq_api"));
     mod.addImport("deepseek", deepseek.module("deepseek"));
     mod.addImport("bot_content", bot_content.module("bot_content"));
+    mod.addImport("trpg_core", trpg_core.module("trpg_core"));
+    mod.addImport("scenario_pack", scenario_pack.module("scenario_pack"));
+    mod.addImport("narrative_engine", narrative_engine.module("narrative_engine"));
 }
