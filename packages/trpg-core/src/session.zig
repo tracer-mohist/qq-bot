@@ -58,6 +58,18 @@ pub const Catalog = struct {
     characters: []const character.Definition = &.{},
     effects: []const effect.Definition = &.{},
     items: []const item.Definition = &.{},
+    /// Scenario override. `0` keeps the default 80-character action limit.
+    action_limit: u8 = 0,
+    /// Scenario override. `0` keeps the default 60-second collection timeout.
+    timeout_ms: u32 = 0,
+
+    pub fn actionLimit(self: Catalog) u8 {
+        return if (self.action_limit == 0) max_action_len else self.action_limit;
+    }
+
+    pub fn actionTimeoutMs(self: Catalog) u32 {
+        return if (self.timeout_ms == 0) action_timeout_ms else self.timeout_ms;
+    }
 };
 
 pub const Clock = struct {
@@ -281,6 +293,8 @@ pub const Game = struct {
     last_tool_payload: []const u8 = "",
     history: history.Tree = undefined,
     paused: bool = false,
+    is_group: bool = false,
+    host_id: []const u8 = "",
     turn_timer_id: u32 = 1,
     turn_timer_generation: u32 = 0,
     owned: std.ArrayList([]u8) = .empty,
@@ -309,6 +323,12 @@ pub const Game = struct {
 
     pub fn restoreRng(self: *Game, state: rng_mod.State) void {
         self.rng = rng_mod.Rng.restore(state);
+    }
+
+    /// Bind group/C2C identity used by checkpoint fork authorization.
+    pub fn bindHost(self: *Game, is_group: bool, host_id: []const u8) Error!void {
+        self.is_group = is_group;
+        self.host_id = if (host_id.len == 0) "" else try self.own(host_id);
     }
 
     /// Validate `command` and record events. Dice rolls happen here and are
@@ -545,7 +565,7 @@ pub const Game = struct {
         clock: Clock,
     ) Error!void {
         const generation = self.turn_timer_generation + 1;
-        const fire_at_ms = clock.now_ms + action_timeout_ms;
+        const fire_at_ms = clock.now_ms + self.catalog.actionTimeoutMs();
         try events.append(self.allocator, stamp(clock, .{ .collection_opened = .{
             .generation = generation,
             .fire_at_ms = fire_at_ms,
@@ -577,7 +597,7 @@ pub const Game = struct {
     fn validateAction(self: *const Game, action: Action) Error!void {
         if (self.collection_closed) return error.CollectionClosed;
         if (action.text.len == 0) return error.EmptyAction;
-        if (action.text.len > max_action_len) return error.ActionTooLong;
+        if (action.text.len > self.catalog.actionLimit()) return error.ActionTooLong;
         _ = try self.findActorConst(action.actor_id);
         var i: u8 = 0;
         while (i < self.action_len) : (i += 1) {
@@ -826,13 +846,18 @@ pub const Game = struct {
     }
 
     /// Restore the checkpoint game state into an independent instance and pause this original.
-    pub fn forkFromCheckpoint(self: *Game, checkpoint_id: u32, confirmed: bool) Error!Game {
+    /// Group forks require the host and confirmation. C2C forks require confirmation only.
+    pub fn forkFromCheckpoint(self: *Game, checkpoint_id: u32, actor_id: []const u8, confirmed: bool) Error!Game {
+        const is_host = self.host_id.len > 0 and std.mem.eql(u8, actor_id, self.host_id);
+        try history.authorizeFork(self.is_group, is_host, confirmed);
         const saved = self.findCheckpoint(checkpoint_id) orelse return error.UnknownNode;
         var child = try saved.restore(self.allocator, self.catalog);
         errdefer child.deinit();
         child.history.deinit();
         child.history = try self.history.forkFromCheckpoint(checkpoint_id, confirmed);
         child.paused = false;
+        child.is_group = self.is_group;
+        if (self.host_id.len > 0) child.host_id = try child.own(self.host_id);
         self.paused = true;
         return child;
     }
@@ -1330,7 +1355,7 @@ test "round commit records a history checkpoint" {
     try std.testing.expect(game.history.nodeCount() >= 1);
     const node = try game.history.get(game.history.head_id.?);
     try std.testing.expect(node.checkpoint);
-    var child = try game.forkFromCheckpoint(node.id, true);
+    var child = try game.forkFromCheckpoint(node.id, "ada", true);
     defer child.deinit();
     try std.testing.expect(game.paused);
     try std.testing.expect(game.history.paused);
@@ -1353,7 +1378,7 @@ test "checkpoint fork continues independently while the original stays paused" {
     const checkpoint = original.history.head_id.?;
     const original_hp = original.actors[0].hp;
 
-    var forked = try original.forkFromCheckpoint(checkpoint, true);
+    var forked = try original.forkFromCheckpoint(checkpoint, "ada", true);
     defer forked.deinit();
 
     try std.testing.expect(original.paused);
@@ -1390,10 +1415,64 @@ test "forking an earlier checkpoint restores that checkpoint state" {
     try std.testing.expect(original.actors[0].hp != checkpoint_hp);
     try std.testing.expect(original.phase != checkpoint_phase);
 
-    var child = try original.forkFromCheckpoint(checkpoint, true);
+    var child = try original.forkFromCheckpoint(checkpoint, "ada", true);
     defer child.deinit();
     try std.testing.expect(original.paused);
     try std.testing.expectEqual(checkpoint_hp, child.actors[0].hp);
     try std.testing.expectEqual(checkpoint_phase, child.phase);
     try std.testing.expectEqual(original.actors[0].hp, checkpoint_hp - 3);
+}
+
+test "group checkpoint fork requires the host and confirmation" {
+    const allocator = std.testing.allocator;
+    var game = Game.init(allocator, sampleCatalog(), 41);
+    defer game.deinit();
+    try game.bindHost(true, "host");
+    try commitAll(&game, &.{
+        .begin_character_creation,
+        .{ .add_character = "ada" },
+        .begin_prologue,
+        .begin_action_collection,
+        .begin_resolution,
+        .finish_resolution,
+    });
+    const checkpoint = game.history.head_id.?;
+
+    try std.testing.expectError(error.ConfirmationRequired, game.forkFromCheckpoint(checkpoint, "host", false));
+    try std.testing.expectError(error.HostRequired, game.forkFromCheckpoint(checkpoint, "ada", true));
+    try std.testing.expect(!game.paused);
+
+    var child = try game.forkFromCheckpoint(checkpoint, "host", true);
+    defer child.deinit();
+    try std.testing.expect(game.paused);
+    try std.testing.expect(!child.paused);
+    try std.testing.expect(child.is_group);
+    try std.testing.expectEqualStrings("host", child.host_id);
+}
+
+test "scenario action and timeout overrides reach the engine" {
+    const allocator = std.testing.allocator;
+    var catalog = sampleCatalog();
+    catalog.action_limit = 8;
+    catalog.timeout_ms = 5_000;
+    var game = Game.init(allocator, catalog, 42);
+    defer game.deinit();
+    try commitAll(&game, &.{
+        .begin_character_creation,
+        .{ .add_character = "ada" },
+        .begin_prologue,
+    });
+    const collect = try commit(&game, .begin_action_collection);
+    defer freeResult(allocator, collect);
+    try std.testing.expectEqual(@as(u64, 1_000 + 5_000), collect.effects[0].arm_timer.fire_at_ms);
+
+    try std.testing.expectError(error.ActionTooLong, commit(&game, .{ .submit_action = .{
+        .actor_id = "ada",
+        .text = "123456789",
+    } }));
+    freeResult(allocator, try commit(&game, .{ .submit_action = .{
+        .actor_id = "ada",
+        .text = "12345678",
+    } }));
+    try std.testing.expectEqual(@as(u8, 1), game.action_len);
 }
