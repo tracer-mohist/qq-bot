@@ -214,9 +214,6 @@ test "session fixture runs a deterministic round" {
         @min(checked.events[0].body.check_resolved.result.rolls[0], checked.events[0].body.check_resolved.result.rolls[1]),
         checked.events[0].body.check_resolved.result.kept,
     );
-    session.freeResult(allocator, try game.transact(.finish_resolution, clock, &game.rng));
-    try std.testing.expectEqual(Phase.narration, game.phase);
-
     var replay = Game.init(allocator, catalog, fixture.seed);
     defer replay.deinit();
     session.freeResult(allocator, try replay.transact(.begin_character_creation, clock, &replay.rng));
@@ -229,6 +226,12 @@ test "session fixture runs a deterministic round" {
     } }, clock, &replay.rng));
     session.freeResult(allocator, try replay.transact(.{ .declare_crisis = fixture.crisis }, clock, &replay.rng));
     session.freeResult(allocator, try replay.transact(.begin_resolution, clock, &replay.rng));
+    const replay_rng = replay.rngState();
     try replay.replay(checked.events);
-    try std.testing.expectEqual(checked.events[0].body.check_resolved.result.kept, checked.events[0].body.check_resolved.result.kept);
+    try std.testing.expectEqual(game.phase, replay.phase);
+    try std.testing.expectEqual(game.actors[0].hp, replay.actors[0].hp);
+    try std.testing.expectEqual(replay_rng.s, replay.rngState().s);
+
+    session.freeResult(allocator, try game.transact(.finish_resolution, clock, &game.rng));
+    try std.testing.expectEqual(Phase.narration, game.phase);
 }

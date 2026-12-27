@@ -284,6 +284,7 @@ pub const Game = struct {
     turn_timer_id: u32 = 1,
     turn_timer_generation: u32 = 0,
     owned: std.ArrayList([]u8) = .empty,
+    checkpoints: std.ArrayList(SavedGame) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, catalog: Catalog, seed: u64) Game {
         return .{
@@ -296,6 +297,8 @@ pub const Game = struct {
 
     pub fn deinit(self: *Game) void {
         self.history.deinit();
+        for (self.checkpoints.items) |saved| saved.deinit(self.allocator);
+        self.checkpoints.deinit(self.allocator);
         for (self.owned.items) |text| self.allocator.free(text);
         self.owned.deinit(self.allocator);
     }
@@ -816,14 +819,16 @@ pub const Game = struct {
     }
 
     fn recordCheckpoint(self: *Game, text: []const u8) Error!void {
-        _ = try self.history.append(self.history.head_id, &.{
+        const node_id = try self.history.append(self.history.head_id, &.{
             .{ .visibility = .public, .text = text },
         }, true);
+        try self.checkpoints.append(self.allocator, try SavedGame.capture(self, node_id));
     }
 
-    /// Spawn an independent game from a checkpoint and pause this original.
+    /// Restore the checkpoint game state into an independent instance and pause this original.
     pub fn forkFromCheckpoint(self: *Game, checkpoint_id: u32, confirmed: bool) Error!Game {
-        var child = try self.clone();
+        const saved = self.findCheckpoint(checkpoint_id) orelse return error.UnknownNode;
+        var child = try saved.restore(self.allocator, self.catalog);
         errdefer child.deinit();
         child.history.deinit();
         child.history = try self.history.forkFromCheckpoint(checkpoint_id, confirmed);
@@ -832,48 +837,11 @@ pub const Game = struct {
         return child;
     }
 
-    fn clone(self: *const Game) Error!Game {
-        var child = Game.init(self.allocator, self.catalog, 0);
-        errdefer child.deinit();
-        child.rng = self.rng;
-        child.phase = self.phase;
-        child.round = self.round;
-        child.elapsed_rounds = self.elapsed_rounds;
-        child.actor_len = self.actor_len;
-        child.actors = self.actors;
-        child.action_len = self.action_len;
-        child.task_len = self.task_len;
-        child.crisis_len = self.crisis_len;
-        child.collection_closed = self.collection_closed;
-        child.turn_timer_id = self.turn_timer_id;
-        child.turn_timer_generation = self.turn_timer_generation;
-        child.paused = false;
-
-        var i: u8 = 0;
-        while (i < self.action_len) : (i += 1) {
-            child.actions[i] = .{
-                .actor_id = try child.own(self.actions[i].actor_id),
-                .text = try child.own(self.actions[i].text),
-            };
+    fn findCheckpoint(self: *const Game, node_id: u32) ?SavedGame {
+        for (self.checkpoints.items) |saved| {
+            if (saved.node_id == node_id) return saved;
         }
-        i = 0;
-        while (i < self.task_len) : (i += 1) {
-            child.tasks[i] = .{
-                .id = try child.own(self.tasks[i].id),
-                .status = self.tasks[i].status,
-            };
-        }
-        i = 0;
-        while (i < self.crisis_len) : (i += 1) {
-            child.crises[i] = .{
-                .id = try child.own(self.crises[i].id),
-                .declared = self.crises[i].declared,
-                .resolved = self.crises[i].resolved,
-            };
-        }
-        if (self.last_tool_name.len > 0) child.last_tool_name = try child.own(self.last_tool_name);
-        if (self.last_tool_payload.len > 0) child.last_tool_payload = try child.own(self.last_tool_payload);
-        return child;
+        return null;
     }
 
     fn findActor(self: *Game, id: []const u8) Error!*character.Instance {
@@ -899,6 +867,133 @@ pub const Game = struct {
         errdefer self.allocator.free(copy);
         try self.owned.append(self.allocator, copy);
         return copy;
+    }
+};
+
+const SavedGame = struct {
+    node_id: u32,
+    rng: rng_mod.State,
+    phase: Phase,
+    round: u16,
+    elapsed_rounds: u16,
+    actors: [max_characters]character.Instance,
+    actor_len: u8,
+    actions: [max_actions]Action,
+    action_len: u8,
+    tasks: [max_tasks]Task,
+    task_len: u8,
+    crises: [max_crises]Crisis,
+    crisis_len: u8,
+    collection_closed: bool,
+    last_tool_name: []const u8,
+    last_tool_payload: []const u8,
+    turn_timer_id: u32,
+    turn_timer_generation: u32,
+    owned: std.ArrayList([]u8),
+
+    fn capture(game: *const Game, node_id: u32) Error!SavedGame {
+        var saved = SavedGame{
+            .node_id = node_id,
+            .rng = game.rng.save(),
+            .phase = game.phase,
+            .round = game.round,
+            .elapsed_rounds = game.elapsed_rounds,
+            .actors = game.actors,
+            .actor_len = game.actor_len,
+            .actions = undefined,
+            .action_len = game.action_len,
+            .tasks = undefined,
+            .task_len = game.task_len,
+            .crises = undefined,
+            .crisis_len = game.crisis_len,
+            .collection_closed = game.collection_closed,
+            .last_tool_name = "",
+            .last_tool_payload = "",
+            .turn_timer_id = game.turn_timer_id,
+            .turn_timer_generation = game.turn_timer_generation,
+            .owned = .empty,
+        };
+        errdefer saved.deinit(game.allocator);
+        var i: u8 = 0;
+        while (i < game.action_len) : (i += 1) {
+            saved.actions[i] = .{
+                .actor_id = try saved.own(game.allocator, game.actions[i].actor_id),
+                .text = try saved.own(game.allocator, game.actions[i].text),
+            };
+        }
+        i = 0;
+        while (i < game.task_len) : (i += 1) {
+            saved.tasks[i] = .{
+                .id = try saved.own(game.allocator, game.tasks[i].id),
+                .status = game.tasks[i].status,
+            };
+        }
+        i = 0;
+        while (i < game.crisis_len) : (i += 1) {
+            saved.crises[i] = .{
+                .id = try saved.own(game.allocator, game.crises[i].id),
+                .declared = game.crises[i].declared,
+                .resolved = game.crises[i].resolved,
+            };
+        }
+        if (game.last_tool_name.len > 0) saved.last_tool_name = try saved.own(game.allocator, game.last_tool_name);
+        if (game.last_tool_payload.len > 0) saved.last_tool_payload = try saved.own(game.allocator, game.last_tool_payload);
+        return saved;
+    }
+
+    fn restore(self: SavedGame, allocator: std.mem.Allocator, catalog: Catalog) Error!Game {
+        var game = Game.init(allocator, catalog, 0);
+        errdefer game.deinit();
+        game.rng = rng_mod.Rng.restore(self.rng);
+        game.phase = self.phase;
+        game.round = self.round;
+        game.elapsed_rounds = self.elapsed_rounds;
+        game.actors = self.actors;
+        game.actor_len = self.actor_len;
+        game.action_len = self.action_len;
+        game.task_len = self.task_len;
+        game.crisis_len = self.crisis_len;
+        game.collection_closed = self.collection_closed;
+        game.turn_timer_id = self.turn_timer_id;
+        game.turn_timer_generation = self.turn_timer_generation;
+        var i: u8 = 0;
+        while (i < self.action_len) : (i += 1) {
+            game.actions[i] = .{
+                .actor_id = try game.own(self.actions[i].actor_id),
+                .text = try game.own(self.actions[i].text),
+            };
+        }
+        i = 0;
+        while (i < self.task_len) : (i += 1) {
+            game.tasks[i] = .{
+                .id = try game.own(self.tasks[i].id),
+                .status = self.tasks[i].status,
+            };
+        }
+        i = 0;
+        while (i < self.crisis_len) : (i += 1) {
+            game.crises[i] = .{
+                .id = try game.own(self.crises[i].id),
+                .declared = self.crises[i].declared,
+                .resolved = self.crises[i].resolved,
+            };
+        }
+        if (self.last_tool_name.len > 0) game.last_tool_name = try game.own(self.last_tool_name);
+        if (self.last_tool_payload.len > 0) game.last_tool_payload = try game.own(self.last_tool_payload);
+        return game;
+    }
+
+    fn own(self: *SavedGame, allocator: std.mem.Allocator, text: []const u8) Error![]u8 {
+        const copy = try allocator.dupe(u8, text);
+        errdefer allocator.free(copy);
+        try self.owned.append(allocator, copy);
+        return copy;
+    }
+
+    fn deinit(self: SavedGame, allocator: std.mem.Allocator) void {
+        var owned = self.owned;
+        for (owned.items) |text| allocator.free(text);
+        owned.deinit(allocator);
     }
 };
 
@@ -1176,6 +1271,9 @@ test "decide does not mutate state and replay does not reroll" {
         .begin_action_collection,
         .begin_resolution,
     });
+    const harm_decision = try game.decide(.{ .harm = .{ .actor_id = "ada", .hp = 2 } }, test_clock, &game.rng);
+    defer freeResult(allocator, harm_decision);
+    try game.applyEvents(harm_decision.events);
     const check_decision = try game.decide(.{ .resolve_check = .{
         .actor_id = "ada",
         .target = 40,
@@ -1184,11 +1282,13 @@ test "decide does not mutate state and replay does not reroll" {
     defer freeResult(allocator, check_decision);
     try game.applyEvents(check_decision.events);
 
-    var other_rng = rng_mod.Rng.init(1);
-    const recorded = check_decision.events[0].body.check_resolved.result;
+    const rng_before = replayed.rngState();
+    try replayed.replay(harm_decision.events);
     try replayed.replay(check_decision.events);
-    try std.testing.expectEqual(recorded.kept, check_decision.events[0].body.check_resolved.result.kept);
-    _ = other_rng.d100();
+    try std.testing.expectEqual(game.actors[0].hp, replayed.actors[0].hp);
+    try std.testing.expectEqual(game.phase, replayed.phase);
+    try std.testing.expectEqual(rng_before.s, replayed.rngState().s);
+    try std.testing.expect(!std.mem.eql(u64, &game.rngState().s, &replayed.rngState().s));
 }
 
 test "tool state proposals commit only through decide and apply" {
@@ -1266,4 +1366,34 @@ test "checkpoint fork continues independently while the original stays paused" {
     try std.testing.expectEqual(original_hp - 2, forked.actors[0].hp);
     try std.testing.expectEqual(original_hp, original.actors[0].hp);
     try std.testing.expect(forked.history.nodeCount() >= original.history.nodeCount());
+}
+
+test "forking an earlier checkpoint restores that checkpoint state" {
+    const allocator = std.testing.allocator;
+    var original = Game.init(allocator, sampleCatalog(), 31);
+    defer original.deinit();
+    try commitAll(&original, &.{
+        .begin_character_creation,
+        .{ .add_character = "ada" },
+        .begin_prologue,
+        .begin_action_collection,
+        .begin_resolution,
+        .finish_resolution,
+    });
+    const checkpoint = original.history.head_id.?;
+    const checkpoint_hp = original.actors[0].hp;
+    const checkpoint_phase = original.phase;
+
+    freeResult(allocator, try commit(&original, .finish_narration));
+    freeResult(allocator, try commit(&original, .begin_resolution));
+    freeResult(allocator, try commit(&original, .{ .harm = .{ .actor_id = "ada", .hp = 3 } }));
+    try std.testing.expect(original.actors[0].hp != checkpoint_hp);
+    try std.testing.expect(original.phase != checkpoint_phase);
+
+    var child = try original.forkFromCheckpoint(checkpoint, true);
+    defer child.deinit();
+    try std.testing.expect(original.paused);
+    try std.testing.expectEqual(checkpoint_hp, child.actors[0].hp);
+    try std.testing.expectEqual(checkpoint_phase, child.phase);
+    try std.testing.expectEqual(original.actors[0].hp, checkpoint_hp - 3);
 }
