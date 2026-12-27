@@ -191,13 +191,13 @@ test "round interpret, commit, persist, then narrate or fall back" {
     defer interpreted.deinit(gpa);
 
     var committed = try apply(&value, .{ .commit_resolution = .{
-        .rolls = &.{.{ .actor = "u1", .expr = "1d100", .total = 12, .success = true }},
-        .stats = &.{.{ .actor = "u1", .name = "hp", .value = 9 }},
         .flags = &.{.{ .id = "unlocked", .value = true }},
         .scene = "hall",
     } }, .{ .now_ms = 7 }, rng);
     defer committed.deinit(gpa);
     try std.testing.expect(value.narrative.committed);
+    try std.testing.expectEqual(@as(usize, 0), value.narrative.rolls.items.len);
+    try std.testing.expect(value.narrative.world.statValue("u1", "hp") == null);
 
     var persisted = try apply(&value, .persist_marked, .{ .now_ms = 8 }, rng);
     defer persisted.deinit(gpa);

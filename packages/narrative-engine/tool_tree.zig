@@ -13,68 +13,107 @@ const world_mod = @import("src/world.zig");
 pub const max_children: usize = 7;
 pub const max_depth: usize = 3;
 
-pub const Namespace = enum { world, rules, session };
-
-pub const WorldLeaf = enum { location, npc, lore };
-pub const RulesLeaf = enum { dice, check, status };
-pub const SessionLeaf = enum { task, crisis };
-
-pub const ToolId = union(Namespace) {
-    world: WorldLeaf,
-    rules: RulesLeaf,
-    session: SessionLeaf,
+pub const ids = struct {
+    pub const Namespace = enum { world, rules, session };
+    pub const ToolKind = enum { lookup, propose };
+    pub const ToolId = union(ids.Namespace) {
+        world: world_tools.Leaf,
+        rules: rules.Leaf,
+        session: session_tools.Leaf,
+    };
+    pub const Args = union(ids.Namespace) {
+        world: world_tools.Args,
+        rules: rules.Args,
+        session: session_tools.Args,
+    };
 };
 
-pub const ToolKind = enum { lookup, propose };
-
-pub const WorldArgs = union(WorldLeaf) {
-    location: struct { id: []const u8 },
-    npc: struct { id: []const u8 },
-    lore: struct { key: []const u8 },
+pub const world_tools = struct {
+    pub const Leaf = enum { location, npc, lore };
+    pub const Args = union(Leaf) {
+        location: struct { id: []const u8 },
+        npc: struct { id: []const u8 },
+        lore: struct { key: []const u8 },
+    };
 };
 
-pub const RulesArgs = union(RulesLeaf) {
-    dice: struct { expr: []const u8 },
-    check: struct { actor: []const u8, expr: []const u8 },
-    status: struct { actor: []const u8, name: []const u8 },
+pub const rules = struct {
+    pub const Leaf = enum { dice, check, status };
+    pub const Args = union(Leaf) {
+        dice: struct { expr: []const u8 },
+        check: struct { actor: []const u8, expr: []const u8 },
+        status: struct { actor: []const u8, name: []const u8 },
+    };
 };
 
-pub const SessionArgs = union(SessionLeaf) {
-    task: struct { id: []const u8 },
-    crisis: struct { id: []const u8 },
+pub const session_tools = struct {
+    pub const Leaf = enum { task, crisis };
+    pub const Args = union(Leaf) {
+        task: struct { id: []const u8 },
+        crisis: struct { id: []const u8 },
+    };
 };
 
-pub const Args = union(Namespace) {
-    world: WorldArgs,
-    rules: RulesArgs,
-    session: SessionArgs,
+pub const invoke = struct {
+    pub const CallArgs = struct {
+        id: []const u8 = "",
+        key: []const u8 = "",
+        actor: []const u8 = "",
+        name: []const u8 = "",
+        expr: []const u8 = "",
+    };
+    pub const LookupResult = struct {
+        tool: ids.ToolId,
+        found: bool,
+        text: []const u8,
+    };
+    pub const LoreView = struct {
+        key: []const u8,
+        text: []const u8,
+    };
+    pub const Intent = struct {
+        tool: ids.ToolId,
+        actor: []const u8 = "",
+        target: []const u8 = "",
+        expr: []const u8 = "",
+    };
+    pub const ErrorKind = enum {
+        unknown_name,
+        bad_args,
+        unknown_actor,
+        invalid_expr,
+    };
+    pub const CallError = struct {
+        kind: invoke.ErrorKind,
+        message: []const u8,
+    };
+    pub const CallResult = union(enum) {
+        lookup: invoke.LookupResult,
+        intent: invoke.Intent,
+        err: invoke.CallError,
+    };
 };
 
-pub const CallArgs = struct {
-    id: []const u8 = "",
-    key: []const u8 = "",
-    actor: []const u8 = "",
-    name: []const u8 = "",
-    expr: []const u8 = "",
+pub const graph = struct {
+    pub const Node = struct {
+        name: []const u8,
+        children: []const graph.Node = &.{},
+        tool: ?ids.ToolId = null,
+    };
 };
 
-pub const LookupResult = struct {
-    tool: ToolId,
-    found: bool,
-    text: []const u8,
-};
-
-pub const LoreView = struct {
-    key: []const u8,
-    text: []const u8,
-};
-
-pub const Intent = struct {
-    tool: ToolId,
-    actor: []const u8 = "",
-    target: []const u8 = "",
-    expr: []const u8 = "",
-};
+pub const Namespace = ids.Namespace;
+pub const ToolId = ids.ToolId;
+pub const ToolKind = ids.ToolKind;
+pub const Args = ids.Args;
+pub const CallArgs = invoke.CallArgs;
+pub const LookupResult = invoke.LookupResult;
+pub const LoreView = invoke.LoreView;
+pub const Intent = invoke.Intent;
+pub const ErrorKind = invoke.ErrorKind;
+pub const CallError = invoke.CallError;
+pub const CallResult = invoke.CallResult;
+pub const Node = graph.Node;
 
 pub const ToolError = error{
     UnknownTool,
@@ -82,30 +121,6 @@ pub const ToolError = error{
     TooManyChildren,
     InvalidExpr,
     UnknownActor,
-};
-
-pub const ErrorKind = enum {
-    unknown_name,
-    bad_args,
-    unknown_actor,
-    invalid_expr,
-};
-
-pub const CallError = struct {
-    kind: ErrorKind,
-    message: []const u8,
-};
-
-pub const CallResult = union(enum) {
-    lookup: LookupResult,
-    intent: Intent,
-    err: CallError,
-};
-
-pub const Node = struct {
-    name: []const u8,
-    children: []const Node = &.{},
-    tool: ?ToolId = null,
 };
 
 pub const tree: Node = .{
@@ -434,4 +449,6 @@ test "unknown names and bad arguments become error results" {
     const proposed = call(&session, "rules/check", .{ .actor = "u1", .expr = "1d100" });
     try std.testing.expect(proposed == .intent);
     try std.testing.expectEqual(session_mod.Phase.lobby, session.phase());
+    try std.testing.expectEqual(@as(usize, 0), session.narrative.rolls.items.len);
+    try std.testing.expect(session.narrative.world.statValue("u1", "hp") == null);
 }

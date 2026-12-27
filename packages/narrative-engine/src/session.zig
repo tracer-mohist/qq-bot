@@ -105,25 +105,11 @@ pub const CommittedRoll = struct {
     success: ?bool,
 };
 
+/// Narrative commit payload. HP, items, and roll totals stay in trpg-core.
 pub const Resolution = struct {
-    rolls: []const CommittedRollIn = &.{},
-    stats: []const StatIn = &.{},
     flags: []const FlagIn = &.{},
     facts: []const FactIn = &.{},
     scene: ?[]const u8 = null,
-};
-
-pub const CommittedRollIn = struct {
-    actor: []const u8,
-    expr: []const u8,
-    total: i32,
-    success: ?bool = null,
-};
-
-pub const StatIn = struct {
-    actor: []const u8,
-    name: []const u8,
-    value: i32,
 };
 
 pub const FlagIn = struct {
@@ -777,21 +763,6 @@ pub const Session = struct {
     fn commitResolution(self: *Session, resolution: Resolution, outcome: *ApplyOutcome) SessionError!void {
         if (self.narrative.phase != .resolution) return error.WrongPhase;
         if (self.narrative.committed) return error.WrongPhase;
-        for (resolution.rolls) |roll| {
-            if (!self.narrative.queue.contains(roll.actor)) return error.UnknownPlayer;
-            const expr = dice.parseExpr(roll.expr) catch return error.InvalidExpr;
-            if (self.narrative.rolls.items.len >= max_rolls) return error.TooManyRolls;
-            try self.narrative.rolls.append(self.gpa, .{
-                .actor = try self.gpa.dupe(u8, roll.actor),
-                .expr = expr,
-                .total = roll.total,
-                .success = roll.success,
-            });
-        }
-        for (resolution.stats) |stat| {
-            if (!self.narrative.queue.contains(stat.actor)) return error.UnknownPlayer;
-            try self.narrative.world.commitStat(self.gpa, stat.actor, stat.name, stat.value);
-        }
         for (resolution.flags) |flag| {
             try self.narrative.world.setFlagVis(self.gpa, flag.id, flag.value, flag.visibility, flag.owner);
         }
@@ -1121,6 +1092,37 @@ test "flag-gated transition stays blocked until unlocked" {
     try std.testing.expect(!session.transitionAllowed("hall"));
     try session.narrative.world.setFlag(gpa, "unlocked", true);
     try std.testing.expect(session.transitionAllowed("hall"));
+}
+
+test "commit_resolution writes narrative flags and does not write HP or roll totals" {
+    const gpa = std.testing.allocator;
+    var seed: u64 = 1;
+    const rng: Rng = .{ .ptr = &seed, .next_u64 = testRng };
+    var session = try Session.init(gpa, .{
+        .graph = sampleGraph(),
+        .channel = .c2c,
+        .players = &.{.{ .id = "u1", .name = "Ada" }},
+    });
+    defer session.deinit();
+    var opened = try session.apply(.begin_collection, .{ .now_ms = 0 }, rng);
+    defer opened.deinit(gpa);
+    var submitted = try session.apply(.{ .submit_action = .{ .actor = "u1", .text = "inspect lock" } }, .{ .now_ms = 1 }, rng);
+    defer submitted.deinit(gpa);
+    var interpreted = try session.apply(.{ .model_result = .{
+        .kind = .interpret,
+        .text = "{\"proposals\":[{\"actor\":\"u1\",\"intent\":\"inspect\"}]}",
+    } }, .{ .now_ms = 2 }, rng);
+    defer interpreted.deinit(gpa);
+    try session.narrative.world.commitStat(gpa, "u1", "hp", 8);
+    var committed = try session.apply(.{ .commit_resolution = .{
+        .flags = &.{.{ .id = "unlocked", .value = true }},
+        .scene = "hall",
+    } }, .{ .now_ms = 3 }, rng);
+    defer committed.deinit(gpa);
+    try std.testing.expect(session.narrative.committed);
+    try std.testing.expect(session.narrative.world.flagValue("unlocked"));
+    try std.testing.expectEqual(@as(i32, 8), session.narrative.world.statValue("u1", "hp").?);
+    try std.testing.expectEqual(@as(usize, 0), session.narrative.rolls.items.len);
 }
 
 test "decide does not mutate and replay applies recorded model events" {

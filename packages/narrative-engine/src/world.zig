@@ -450,7 +450,10 @@ pub fn evaluateCheck(kind: CheckKind, total: i32, dc: ?i16) Check {
         .kind = kind,
         .dc = dc,
         .total = total,
-        .success = if (dc) |threshold| total >= threshold else null,
+        .success = if (dc) |threshold| switch (kind) {
+            .d100 => total <= threshold,
+            .d20, .raw => total >= threshold,
+        } else null,
     };
 }
 
@@ -513,6 +516,17 @@ test "evaluateCheck compares against DC" {
     try std.testing.expectEqual(false, miss.success.?);
     const raw = evaluateCheck(.raw, 8, null);
     try std.testing.expect(raw.success == null);
+}
+
+test "d100 succeeds only when the roll is at most the target" {
+    const under = evaluateCheck(.d100, 12, 40);
+    try std.testing.expectEqual(true, under.success.?);
+    const over = evaluateCheck(.d100, 41, 40);
+    try std.testing.expectEqual(false, over.success.?);
+    const equal = evaluateCheck(.d100, 40, 40);
+    try std.testing.expectEqual(true, equal.success.?);
+    const high_roll_low_target = evaluateCheck(.d100, 40, 12);
+    try std.testing.expectEqual(false, high_roll_low_target.success.?);
 }
 
 test "formatExpr writes compact notation" {
