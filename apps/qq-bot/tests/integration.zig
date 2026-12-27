@@ -1,0 +1,164 @@
+//! Integration tests with local mock fixtures. Live QQ and DeepSeek calls are
+//! not exercised here.
+
+const std = @import("std");
+const qq_bot = @import("qq_bot");
+const qq_api = @import("qq_api");
+
+test "C2C help fixture routes through qq-api event parsing" {
+    try expectFixtureReply("c2c-help.json");
+}
+
+test "group at help fixture routes through qq-api event parsing" {
+    try expectFixtureReply("group-at-help.json");
+}
+
+test "qq-api C2C fixture uses the mock model" {
+    var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.c2c_message_create);
+    defer parsed.deinit();
+    const message = qq_bot.live.inboundFromEvent(&parsed).?;
+    try std.testing.expect(message.kind == .c2c);
+    try std.testing.expectEqualStrings("USEROPENID", parsed.conversation().?.id);
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const reply = try qq_bot.router.handle(&harness.ctx, message);
+    defer harness.allocator.free(reply);
+    try std.testing.expectEqualStrings("pong", reply);
+}
+
+test "qq-api group fixture stays on the group conversation key" {
+    var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.group_at_message_create);
+    defer parsed.deinit();
+    const message = qq_bot.live.inboundFromEvent(&parsed).?;
+    try std.testing.expect(message.kind == .group);
+    const key = try qq_bot.session.SessionStore.conversationKey(std.testing.allocator, message);
+    defer std.testing.allocator.free(key);
+    try std.testing.expectEqualStrings("group:GROUPOPENID", key);
+    try std.testing.expect(!std.mem.eql(u8, message.group_openid, message.member_openid));
+}
+
+test "C2C and group keys stay isolated for the same looking id" {
+    const c2c = try qq_bot.session.SessionStore.conversationKey(std.testing.allocator, .{
+        .kind = .c2c,
+        .message_id = "m",
+        .content = "x",
+        .user_openid = "same",
+    });
+    defer std.testing.allocator.free(c2c);
+    const group = try qq_bot.session.SessionStore.conversationKey(std.testing.allocator, .{
+        .kind = .group,
+        .message_id = "m",
+        .content = "x",
+        .group_openid = "same",
+        .member_openid = "mem",
+    });
+    defer std.testing.allocator.free(group);
+    try std.testing.expect(!std.mem.eql(u8, c2c, group));
+}
+
+test "group TRPG fixture starts a lobby" {
+    const raw = try readFixture(std.testing.allocator, "group-at-trpg.json");
+    defer std.testing.allocator.free(raw);
+    var parsed = try qq_api.parseEvent(std.testing.allocator, raw);
+    defer parsed.deinit();
+    const message = qq_bot.live.inboundFromEvent(&parsed).?;
+    try std.testing.expect(message.kind == .group);
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const reply = try qq_bot.router.handle(&harness.ctx, message);
+    defer harness.allocator.free(reply);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "lobby") != null);
+}
+
+test "webhook validation fixture is accepted by qq-api" {
+    var response = try qq_api.webhook.handle(std.testing.allocator, std.testing.io, .{
+        .secret = "DG5g3B4j9X2KOErG",
+    }, .{
+        .body = qq_api.fixtures.webhook_validation,
+    });
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqual(std.http.Status.ok, response.status);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "plain_token") != null);
+}
+
+fn expectFixtureReply(name: []const u8) !void {
+    const raw = try readFixture(std.testing.allocator, name);
+    defer std.testing.allocator.free(raw);
+    var parsed = try qq_api.parseEvent(std.testing.allocator, raw);
+    defer parsed.deinit();
+    const message = qq_bot.live.inboundFromEvent(&parsed).?;
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const reply = try qq_bot.router.handle(&harness.ctx, message);
+    defer harness.allocator.free(reply);
+    try std.testing.expect(reply.len > 0);
+}
+
+fn readFixture(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    const candidates = [_][]const u8{
+        "apps/qq-bot/tests/fixtures",
+        "tests/fixtures",
+        "../tests/fixtures",
+    };
+    const io = std.testing.io;
+    for (candidates) |dir| {
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name });
+        defer allocator.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch continue;
+        return bytes;
+    }
+    return error.FixtureNotFound;
+}
+
+const Harness = struct {
+    allocator: std.mem.Allocator,
+    sessions: qq_bot.session.SessionStore,
+    games: qq_bot.aggregate.Store,
+    clock: qq_bot.clock.ManualClock = .{},
+    timers: qq_bot.timers.Scheduler,
+    pending: std.StringHashMap(qq_bot.router.PendingNav),
+    content_mock: qq_bot.router.MockContent = .{},
+    model_mock: qq_bot.router.MockModel = .{},
+    trpg_mock: qq_bot.trpg_mock.Mock = .{},
+    ctx: qq_bot.router.Context = undefined,
+
+    fn init(self: *Harness) !void {
+        self.* = .{
+            .allocator = std.testing.allocator,
+            .sessions = qq_bot.session.SessionStore.init(std.testing.allocator, 8),
+            .games = qq_bot.aggregate.Store.init(std.testing.allocator, 1, 60_000, 80),
+            .timers = qq_bot.timers.Scheduler.init(std.testing.allocator),
+            .pending = std.StringHashMap(qq_bot.router.PendingNav).init(std.testing.allocator),
+        };
+        self.ctx = .{
+            .allocator = self.allocator,
+            .bot_name = "qq-bot",
+            .content = self.content_mock.content(),
+            .model = self.model_mock.model(),
+            .engines = self.trpg_mock.engines(),
+            .sessions = &self.sessions,
+            .games = &self.games,
+            .clock = self.clock.clock(),
+            .timers = &self.timers,
+            .pending = &self.pending,
+        };
+    }
+
+    fn deinit(self: *Harness) void {
+        var it = self.pending.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.actor_id);
+            self.allocator.free(entry.value_ptr.target);
+        }
+        self.pending.deinit();
+        self.timers.deinit();
+        self.games.deinit();
+        self.sessions.deinit();
+    }
+};

@@ -60,10 +60,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(trpg_history_tests).step);
     addScenarioPackTests(b, test_step, scenario_pack);
     addRootTests(b, test_step, "packages/narrative-engine", "root.zig", target, optimize);
-    addRootTests(b, test_step, "apps/qq-bot", "src/main.zig", target, optimize);
+    addAppTests(b, test_step, qq_bot_app, qq_api, deepseek, bot_content, target, optimize);
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
-    _ = qq_api;
-    _ = deepseek;
     _ = narrative_engine;
 
     const git_check_step = b.step("git-check", "Check branch, commit, and tag policy");
@@ -110,6 +108,36 @@ fn addScenarioPackTests(b: *std.Build, test_step: *std.Build.Step, scenario_pack
         .root_module = scenario_pack.module("scenario_pack"),
     });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn addAppTests(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    qq_bot_app: *std.Build.Dependency,
+    qq_api: *std.Build.Dependency,
+    deepseek: *std.Build.Dependency,
+    bot_content: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) void {
+    const unit_tests = b.addTest(.{
+        .root_module = qq_bot_app.module("qq_bot"),
+    });
+    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+
+    const integration_mod = b.createModule(.{
+        .root_source_file = b.path("apps/qq-bot/tests/integration.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    integration_mod.addImport("qq_api", qq_api.module("qq_api"));
+    integration_mod.addImport("deepseek", deepseek.module("deepseek"));
+    integration_mod.addImport("bot_content", bot_content.module("bot_content"));
+    integration_mod.addImport("qq_bot", qq_bot_app.module("qq_bot"));
+    const integration_tests = b.addTest(.{
+        .root_module = integration_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(integration_tests).step);
 }
 
 fn addRootTests(
