@@ -8,6 +8,7 @@
 //!
 //! This file is the scenario-pack data contract until that reconciliation.
 //! History-tree nodes, checkpoints, and forks belong to `trpg-core`.
+//! After `trpg-core` lands, the allowed edge is `scenario-pack` → `trpg-core`.
 
 /// QQ play surface. C2C and Group sessions stay isolated.
 pub const PlayMode = enum {
@@ -15,10 +16,11 @@ pub const PlayMode = enum {
     group,
 };
 
-/// Lore and NPC notes. Hidden entries must stay out of group messages.
+/// Lore visibility. `player` and `gm` entries stay out of group messages.
 pub const Visibility = enum {
     public,
-    hidden,
+    player,
+    gm,
 };
 
 pub const Advantage = enum {

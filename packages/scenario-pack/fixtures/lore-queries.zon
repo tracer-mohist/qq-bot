@@ -2,17 +2,17 @@
     .cases = .{
         .{
             .query = "渡船",
-            .include_hidden = false,
+            .include_gm = false,
             .expect_id = "night-ferry-route",
         },
         .{
             .query = "灯会",
-            .include_hidden = false,
+            .include_gm = false,
             .expect_id = "lantern-festival",
         },
         .{
             .query = "沈青失踪",
-            .include_hidden = true,
+            .include_gm = true,
             .expect_id = "missing-passenger",
         },
     },

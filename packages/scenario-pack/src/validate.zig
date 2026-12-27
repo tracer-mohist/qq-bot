@@ -97,7 +97,7 @@ pub fn scenario(
         .c2c => if (data.min_players != 1 or data.max_players != 1) return error.InvalidPlayMode,
         .group => if (data.min_players < 2 or data.max_players < data.min_players) return error.InvalidPlayMode,
     }
-    if (data.action_limit_chars != 80 or data.collect_timeout_s != 60) return error.InvalidPlayMode;
+    if (data.action_limit_chars == 0 or data.collect_timeout_s == 0) return error.InvalidPlayMode;
     if (data.scenes.len == 0 or data.scenes.len > max_scenes) return error.TooManyScenes;
     if (data.endings.len == 0) return error.MissingEnding;
 

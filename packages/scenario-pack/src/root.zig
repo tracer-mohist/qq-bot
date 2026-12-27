@@ -83,6 +83,8 @@ test "c2c and group scenarios are ready to run" {
     try std.testing.expectEqualStrings("night-ferry", solo.id);
     try std.testing.expect(solo.mode == .c2c);
     try std.testing.expectEqual(@as(u8, 1), solo.min_players);
+    try std.testing.expectEqual(@as(u8, 80), solo.action_limit_chars);
+    try std.testing.expectEqual(@as(u16, 60), solo.collect_timeout_s);
     try std.testing.expect(solo.scenes.len >= 4);
     try std.testing.expect(solo.endings.len >= 2);
 
@@ -120,13 +122,13 @@ test "lore search finds public entries and hides secret notes" {
         try std.testing.expect(hit.visibility == .public);
     }
 
-    const hidden_open = try searchLore(allocator, "沈青失踪", .{ .include_hidden = true });
+    const hidden_open = try searchLore(allocator, "沈青失踪", .{ .include_gm = true });
     defer allocator.free(hidden_open);
-    var saw_hidden = false;
+    var saw_gm = false;
     for (hidden_open) |hit| {
-        if (hit.visibility == .hidden) saw_hidden = true;
+        if (hit.visibility == .gm) saw_gm = true;
     }
-    try std.testing.expect(saw_hidden);
+    try std.testing.expect(saw_gm);
 
     const empty = try searchLore(allocator, "   ", .{});
     defer allocator.free(empty);
@@ -155,7 +157,7 @@ test "lore query fixture matches expected ids" {
     const Fixture = struct {
         cases: []const struct {
             query: []const u8,
-            include_hidden: bool,
+            include_gm: bool,
             expect_id: []const u8,
         },
     };
@@ -168,7 +170,7 @@ test "lore query fixture matches expected ids" {
     });
 
     for (fixture.cases) |case| {
-        const hits = try searchLore(allocator, case.query, .{ .include_hidden = case.include_hidden });
+        const hits = try searchLore(allocator, case.query, .{ .include_gm = case.include_gm });
         defer allocator.free(hits);
         try std.testing.expect(hits.len >= 1);
         try std.testing.expectEqualStrings(case.expect_id, hits[0].id);

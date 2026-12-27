@@ -11,7 +11,8 @@ pub const Hit = struct {
 };
 
 pub const Options = struct {
-    include_hidden: bool = false,
+    include_player: bool = false,
+    include_gm: bool = false,
     limit: usize = 8,
 };
 
@@ -30,7 +31,8 @@ pub fn search(
     errdefer hits.deinit(allocator);
 
     for (pack_world.lore) |entry| {
-        if (entry.visibility == .hidden and !options.include_hidden) continue;
+        if (entry.visibility == .player and !options.include_player) continue;
+        if (entry.visibility == .gm and !options.include_gm) continue;
         const score = scoreEntry(entry, trimmed);
         if (score == 0) continue;
         try hits.append(allocator, .{

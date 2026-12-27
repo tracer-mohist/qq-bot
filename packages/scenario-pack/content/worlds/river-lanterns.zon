@@ -28,14 +28,14 @@
             .title = "失踪乘客",
             .body = "沈青失踪的记录只写在船吏私账里。她在开船前把一枚铜钥匙交给了货舱。",
             .tags = .{ "沈青", "失踪", "私账" },
-            .visibility = .hidden,
+            .visibility = .gm,
         },
         .{
             .id = "ferry-hold-secret",
             .title = "货舱夹层",
             .body = "货舱底板下有夹层。夹层里藏着未寄出的家书，署名仍是沈青。",
             .tags = .{ "货舱", "夹层", "家书" },
-            .visibility = .hidden,
+            .visibility = .gm,
         },
     },
     .npcs = .{
