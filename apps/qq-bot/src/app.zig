@@ -413,7 +413,7 @@ pub const App = struct {
         defer self.allocator.free(tools);
         const bytes = try persist.encodeSnapshot(self.allocator, .{
             .prng_seed = self.runtime.prng_seed,
-            .prng_draws = self.games.prng_draws,
+            .prng_draws = 0,
             .dedup = dedup,
             .sessions = sessions,
             .games = games,

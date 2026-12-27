@@ -126,7 +126,7 @@ fn trpgCommand(
     }
     if (std.mem.eql(u8, parsed.name, "begin")) {
         if (!std.mem.eql(u8, game.host_id, actor)) return ctx.allocator.dupe(u8, "host only");
-        if (!ctx.games.begin(game, ctx.clock)) return ctx.allocator.dupe(u8, "cannot begin");
+        if (!try ctx.games.begin(game, ctx.clock)) return ctx.allocator.dupe(u8, "cannot begin");
         _ = try ctx.timers.arm(key, game.deadline_ms, game.round_id);
         ctx.sessions.checkpoint(conv);
         return ctx.allocator.dupe(u8, "collecting");

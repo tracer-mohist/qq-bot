@@ -250,10 +250,6 @@ pub fn restoreRules(
     }
 }
 
-pub fn prepareRules(rules: *trpg_core.Game, clock: clock_mod.Clock) !void {
-    try ensurePlayable(rules, clock, &.{});
-}
-
 fn rulesFor(store: *aggregate.Store, game: ?*aggregate.Game) *trpg_core.Game {
     if (game) |current| return &current.rules;
     return &store.table_rules;
@@ -482,7 +478,7 @@ test "round check uses the acting player and character skill" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "mem1", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "mem1", "look around", clock.clock());
     var live: @import("engine.zig").Live = .{};
     try store.resolve(game, live.engines(), clock.clock());
@@ -497,7 +493,7 @@ test "round resolution checks every submitted participant" {
     const game = try store.start("group:g1", "lantern", "host", "gate");
     try std.testing.expect(try store.join(game, "p2"));
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "spot-theft", clock.clock());
     _ = try store.submitAction(game, "p2", "carry-oil", clock.clock());
     var live: @import("engine.zig").Live = .{};

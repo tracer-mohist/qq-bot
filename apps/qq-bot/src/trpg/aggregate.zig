@@ -77,7 +77,6 @@ pub const Store = struct {
     allocator: Allocator,
     games: std.StringHashMap(*Game),
     prng: std.Random.DefaultPrng,
-    prng_draws: u64 = 0,
     next_game: u32 = 1,
     action_timeout_ms: u32,
     action_char_limit: u32,
@@ -186,16 +185,16 @@ pub const Store = struct {
         return true;
     }
 
-    pub fn begin(self: *Store, game: *Game, clock: clock_mod.Clock) bool {
+    pub fn begin(self: *Store, game: *Game, clock: clock_mod.Clock) !bool {
         if (game.phase != .lobby and game.phase != .character_creation and game.phase != .prologue) return false;
-        @import("decide.zig").prepareGame(game, clock) catch return false;
+        try @import("decide.zig").prepareGame(game, clock);
+        try clearRecordedNarration(self.allocator, game);
         game.phase = .action_collection;
         game.deadline_ms = clock.nowMs() + self.action_timeout_ms;
         game.committed = false;
         game.model_calls = 0;
         game.round_id += 1;
         game.paused = false;
-        clearRecordedNarration(self.allocator, game) catch return false;
         clearActions(self.allocator, game);
         return true;
     }
@@ -347,11 +346,6 @@ pub const Store = struct {
         return true;
     }
 
-    pub fn draw(self: *Store) u64 {
-        self.prng_draws += 1;
-        return self.prng.next();
-    }
-
     pub fn rememberMessage(self: *Store, game: *Game, message_id: []const u8) Allocator.Error!void {
         self.allocator.free(game.last_message_id);
         game.last_message_id = try self.allocator.dupe(u8, message_id);
@@ -360,12 +354,11 @@ pub const Store = struct {
     pub fn encode(self: *Store, allocator: Allocator) Allocator.Error![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.print(allocator, "P {d} {d} {d} {d} {d} {d}\n", .{
+        try out.print(allocator, "P {d} {d} {d} {d} {d}\n", .{
             self.prng.s[0],
             self.prng.s[1],
             self.prng.s[2],
             self.prng.s[3],
-            self.prng_draws,
             self.next_game,
         });
         var it = self.games.iterator();
@@ -417,15 +410,10 @@ pub const Store = struct {
         }
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
-            if (line.len < 2) continue;
+            if (line.len == 0) continue;
+            if (line.len < 2) return error.CorruptGameSnapshot;
             if (std.mem.startsWith(u8, line, "P ")) {
-                var parts = std.mem.splitScalar(u8, line[2..], ' ');
-                self.prng.s[0] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-                self.prng.s[1] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-                self.prng.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-                self.prng.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-                self.prng_draws = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-                self.next_game = std.fmt.parseInt(u32, parts.next() orelse "1", 10) catch 1;
+                try self.loadPrng(line[2..]);
                 continue;
             }
             if (std.mem.startsWith(u8, line, "G ")) {
@@ -441,35 +429,14 @@ pub const Store = struct {
                 continue;
             }
             if (std.mem.startsWith(u8, line, "Y ")) {
-                var fields = std.mem.splitScalar(u8, line[2..], '\t');
-                const game_id = try unescape(self.allocator, fields.next() orelse continue);
-                defer self.allocator.free(game_id);
-                const player_id = try unescape(self.allocator, fields.next() orelse continue);
-                defer self.allocator.free(player_id);
-                const departed = std.mem.eql(u8, fields.next() orelse "0", "1");
-                const game = self.games.get(game_id) orelse continue;
-                if (findPlayer(game, player_id) == null) {
-                    try game.players.append(self.allocator, .{
-                        .id = try self.allocator.dupe(u8, player_id),
-                        .departed = departed,
-                    });
-                }
+                try self.loadPlayer(line[2..]);
                 continue;
             }
             if (std.mem.startsWith(u8, line, "A ")) {
-                var fields = std.mem.splitScalar(u8, line[2..], '\t');
-                const game_id = try unescape(self.allocator, fields.next() orelse continue);
-                defer self.allocator.free(game_id);
-                const player_id = try unescape(self.allocator, fields.next() orelse continue);
-                defer self.allocator.free(player_id);
-                const text = try unescape(self.allocator, fields.rest());
-                defer self.allocator.free(text);
-                const game = self.games.get(game_id) orelse continue;
-                try game.actions.append(self.allocator, .{
-                    .player_id = try self.allocator.dupe(u8, player_id),
-                    .text = try self.allocator.dupe(u8, text),
-                });
+                try self.loadAction(line[2..]);
+                continue;
             }
+            return error.CorruptGameSnapshot;
         }
         var games = self.games.iterator();
         while (games.next()) |entry| {
@@ -480,33 +447,46 @@ pub const Store = struct {
         }
     }
 
-    fn loadGame(self: *Store, line: []const u8) Allocator.Error!void {
+    fn loadPrng(self: *Store, line: []const u8) !void {
+        var parts = std.mem.splitScalar(u8, line, ' ');
+        self.prng.s[0] = try parseIntField(u64, try requireField(&parts));
+        self.prng.s[1] = try parseIntField(u64, try requireField(&parts));
+        self.prng.s[2] = try parseIntField(u64, try requireField(&parts));
+        self.prng.s[3] = try parseIntField(u64, try requireField(&parts));
+        self.next_game = try parseIntField(u32, try requireField(&parts));
+        try requireEnd(&parts);
+    }
+
+    fn loadGame(self: *Store, line: []const u8) !void {
         var fields = std.mem.splitScalar(u8, line, '\t');
-        const key = try unescape(self.allocator, fields.next() orelse return);
+        const key = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(key);
-        const channel = try unescape(self.allocator, fields.next() orelse return);
+        const channel = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(channel);
-        const scenario = try unescape(self.allocator, fields.next() orelse return);
+        const scenario = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(scenario);
-        const scene = try unescape(self.allocator, fields.next() orelse return);
+        const scene = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(scene);
-        const host = try unescape(self.allocator, fields.next() orelse return);
+        const host = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(host);
-        const meta = fields.next() orelse return;
-        const resolution = try unescape(self.allocator, fields.next() orelse "");
+        const meta = try requireField(&fields);
+        const resolution = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(resolution);
-        const narration = try unescape(self.allocator, fields.next() orelse "");
+        const narration = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(narration);
-        const last_message = try unescape(self.allocator, fields.rest());
+        const last_message = try unescape(self.allocator, try requireField(&fields));
         errdefer self.allocator.free(last_message);
+        try requireEnd(&fields);
         var parts = std.mem.splitScalar(u8, meta, ' ');
-        const phase = std.meta.stringToEnum(Phase, parts.next() orelse "lobby") orelse .lobby;
-        const paused = std.mem.eql(u8, parts.next() orelse "0", "1");
-        const deadline = std.fmt.parseInt(i64, parts.next() orelse "0", 10) catch 0;
-        const committed = std.mem.eql(u8, parts.next() orelse "0", "1");
-        const roll = std.fmt.parseInt(u32, parts.next() orelse "0", 10) catch 0;
-        const model_calls = std.fmt.parseInt(u8, parts.next() orelse "0", 10) catch 0;
-        const round_id = std.fmt.parseInt(u32, parts.next() orelse "0", 10) catch 0;
+        const phase = std.meta.stringToEnum(Phase, try requireField(&parts)) orelse return error.CorruptGameSnapshot;
+        const paused = try parseFlag(try requireField(&parts));
+        const deadline = try parseIntField(i64, try requireField(&parts));
+        const committed = try parseFlag(try requireField(&parts));
+        const roll = try parseIntField(u32, try requireField(&parts));
+        const model_calls = try parseIntField(u8, try requireField(&parts));
+        const round_id = try parseIntField(u32, try requireField(&parts));
+        try requireEnd(&parts);
+        if (self.games.contains(key)) return error.CorruptGameSnapshot;
         const game = try self.allocator.create(Game);
         errdefer self.allocator.destroy(game);
         game.* = .{
@@ -532,31 +512,67 @@ pub const Store = struct {
         try self.games.put(game.key, game);
     }
 
+    fn loadPlayer(self: *Store, line: []const u8) !void {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const game_id = try unescape(self.allocator, try requireField(&fields));
+        defer self.allocator.free(game_id);
+        const player_id = try unescape(self.allocator, try requireField(&fields));
+        defer self.allocator.free(player_id);
+        const departed = try parseFlag(try requireField(&fields));
+        try requireEnd(&fields);
+        const game = self.games.get(game_id) orelse return error.CorruptGameSnapshot;
+        if (findPlayer(game, player_id) == null) {
+            try game.players.append(self.allocator, .{
+                .id = try self.allocator.dupe(u8, player_id),
+                .departed = departed,
+            });
+        }
+    }
+
+    fn loadAction(self: *Store, line: []const u8) !void {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const game_id = try unescape(self.allocator, try requireField(&fields));
+        defer self.allocator.free(game_id);
+        const player_id = try unescape(self.allocator, try requireField(&fields));
+        defer self.allocator.free(player_id);
+        const text = try unescape(self.allocator, try requireField(&fields));
+        defer self.allocator.free(text);
+        try requireEnd(&fields);
+        const game = self.games.get(game_id) orelse return error.CorruptGameSnapshot;
+        try game.actions.append(self.allocator, .{
+            .player_id = try self.allocator.dupe(u8, player_id),
+            .text = try self.allocator.dupe(u8, text),
+        });
+    }
+
     fn loadRules(self: *Store, line: []const u8, table: bool) !void {
         var fields = std.mem.splitScalar(u8, line, '\t');
-        const key = if (table) "" else try unescape(self.allocator, fields.next() orelse return);
+        const key = if (table) "" else try unescape(self.allocator, try requireField(&fields));
         defer if (!table) self.allocator.free(key);
-        const meta = fields.next() orelse return;
-        const tool_name = try unescape(self.allocator, fields.next() orelse "");
+        const meta = try requireField(&fields);
+        const tool_name = try unescape(self.allocator, try requireField(&fields));
         defer self.allocator.free(tool_name);
-        const tool_payload = try unescape(self.allocator, fields.next() orelse "");
+        const tool_payload = try unescape(self.allocator, try requireField(&fields));
         defer self.allocator.free(tool_payload);
-        const roll_expr = try unescape(self.allocator, fields.next() orelse "");
+        const roll_expr = try unescape(self.allocator, try requireField(&fields));
         defer self.allocator.free(roll_expr);
-        const roll_total_text = fields.next() orelse "";
-        const roll_total: ?i32 = if (roll_total_text.len == 0) null else std.fmt.parseInt(i32, roll_total_text, 10) catch null;
+        const roll_total_text = try requireField(&fields);
+        try requireEnd(&fields);
+        const roll_total: ?i32 = if (roll_total_text.len == 0) null else try parseIntField(i32, roll_total_text);
         var parts = std.mem.splitScalar(u8, meta, ' ');
-        const phase = parts.next() orelse "lobby";
+        const phase = try requireField(&parts);
+        if (std.meta.stringToEnum(trpg_core.Phase, phase) == null) return error.CorruptGameSnapshot;
         var rng_state = trpg_core.RngState{ .s = .{ 0, 0, 0, 0 } };
-        rng_state.s[0] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-        rng_state.s[1] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-        rng_state.s[2] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-        rng_state.s[3] = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+        rng_state.s[0] = try parseIntField(u64, try requireField(&parts));
+        rng_state.s[1] = try parseIntField(u64, try requireField(&parts));
+        rng_state.s[2] = try parseIntField(u64, try requireField(&parts));
+        rng_state.s[3] = try parseIntField(u64, try requireField(&parts));
+        try requireEnd(&parts);
         if (table) {
             try @import("decide.zig").restoreRules(&self.table_rules, phase, rng_state, tool_name, tool_payload, roll_expr, roll_total, &.{});
             return;
         }
-        const game = self.games.get(key) orelse return;
+        const game = self.games.get(key) orelse return error.CorruptGameSnapshot;
         @import("decide.zig").bindCatalog(game);
         try @import("decide.zig").restoreRules(&game.rules, phase, rng_state, tool_name, tool_payload, roll_expr, roll_total, game.players.items);
     }
@@ -602,6 +618,24 @@ fn unescape(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
         }
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn requireField(fields: anytype) error{CorruptGameSnapshot}![]const u8 {
+    return fields.next() orelse error.CorruptGameSnapshot;
+}
+
+fn requireEnd(fields: anytype) error{CorruptGameSnapshot}!void {
+    if (fields.next() != null) return error.CorruptGameSnapshot;
+}
+
+fn parseIntField(comptime T: type, text: []const u8) error{CorruptGameSnapshot}!T {
+    return std.fmt.parseInt(T, text, 10) catch error.CorruptGameSnapshot;
+}
+
+fn parseFlag(text: []const u8) error{CorruptGameSnapshot}!bool {
+    if (std.mem.eql(u8, text, "0")) return false;
+    if (std.mem.eql(u8, text, "1")) return true;
+    return error.CorruptGameSnapshot;
 }
 
 fn findPlayer(game: *Game, player_id: []const u8) ?*Player {
@@ -683,7 +717,7 @@ test "timeout rejects a late action" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     clock.advance(60_000);
     const result = try store.submitAction(game, "host", "open the gate", clock.clock());
     try std.testing.expect(result == .late);
@@ -705,7 +739,7 @@ test "recorded roll survives snapshot restore" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
     var live: @import("engine.zig").Live = .{};
     try store.resolve(game, live.engines(), clock.clock());
@@ -721,7 +755,6 @@ test "recorded roll survives snapshot restore" {
     try std.testing.expectEqual(roll, loaded.recorded_roll);
     try std.testing.expectEqualStrings("rules/check", loaded.rules.last_tool_name);
     try std.testing.expectEqualStrings(game.rules.last_tool_payload, loaded.rules.last_tool_payload);
-    try std.testing.expectEqual(store.prng_draws, restored.prng_draws);
 }
 
 test "round resolve commits recorded_roll through persisted trpg-core apply" {
@@ -729,7 +762,7 @@ test "round resolve commits recorded_roll through persisted trpg-core apply" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     _ = try store.submitAction(game, "host", "open the gate", clock.clock());
     var live: @import("engine.zig").Live = .{};
     try store.resolve(game, live.engines(), clock.clock());
@@ -792,7 +825,7 @@ test "non-empty model narration opens a future collection window" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     var model = NarrateModel{};
     const reply = try finishNarratedRound(&store, game, clock.clock(), model.model());
     defer std.testing.allocator.free(reply);
@@ -809,7 +842,7 @@ test "empty or failed model narration still opens a future collection window" {
     var clock = clock_mod.ManualClock{};
 
     const empty_game = try store.start("group:empty", "lantern", "host", "gate");
-    try std.testing.expect(store.begin(empty_game, clock.clock()));
+    try std.testing.expect(try store.begin(empty_game, clock.clock()));
     var empty_model = NarrateModel{ .reply = "" };
     const empty_reply = try finishNarratedRound(&store, empty_game, clock.clock(), empty_model.model());
     defer std.testing.allocator.free(empty_reply);
@@ -817,7 +850,7 @@ test "empty or failed model narration still opens a future collection window" {
     try std.testing.expect(empty_game.deadline_ms > clock.clock().nowMs());
 
     const failed_game = try store.start("group:fail", "lantern", "host", "gate");
-    try std.testing.expect(store.begin(failed_game, clock.clock()));
+    try std.testing.expect(try store.begin(failed_game, clock.clock()));
     var failed_model = NarrateModel{ .fail = error.Unavailable };
     const failed_reply = try finishNarratedRound(&store, failed_game, clock.clock(), failed_model.model());
     defer std.testing.allocator.free(failed_reply);
@@ -830,7 +863,7 @@ test "recorded narration replay restores the committed collection window" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     var model = NarrateModel{};
     const first = try finishNarratedRound(&store, game, clock.clock(), model.model());
     defer std.testing.allocator.free(first);
@@ -863,7 +896,7 @@ test "timeout-ended round still opens a future collection window" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     clock.advance(60_000);
     try std.testing.expect(Store.timeoutDue(game, clock.clock()));
     var live: @import("engine.zig").Live = .{};
@@ -881,7 +914,7 @@ test "recorded narration replay does not roll the committed round again" {
     defer store.deinit();
     const game = try store.start("group:g1", "lantern", "host", "gate");
     var clock = clock_mod.ManualClock{};
-    try std.testing.expect(store.begin(game, clock.clock()));
+    try std.testing.expect(try store.begin(game, clock.clock()));
     var model = NarrateModel{};
     const first = try finishNarratedRound(&store, game, clock.clock(), model.model());
     defer std.testing.allocator.free(first);
@@ -893,4 +926,49 @@ test "recorded narration replay does not roll the committed round again" {
     defer std.testing.allocator.free(replayed);
     try std.testing.expectEqual(roll, game.recorded_roll);
     try std.testing.expectEqual(rng_state.s, game.rules.rngState().s);
+}
+
+fn expectCorruptSnapshot(bytes: []const u8) !void {
+    var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
+    defer restored.deinit();
+    try std.testing.expectError(error.CorruptGameSnapshot, restored.load(bytes));
+}
+
+fn replaceOnce(haystack: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
+    const index = std.mem.indexOf(u8, haystack, needle) orelse return error.TestUnexpectedResult;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(std.testing.allocator);
+    try out.appendSlice(std.testing.allocator, haystack[0..index]);
+    try out.appendSlice(std.testing.allocator, replacement);
+    try out.appendSlice(std.testing.allocator, haystack[index + needle.len ..]);
+    return out.toOwnedSlice(std.testing.allocator);
+}
+
+test "malformed game snapshot input is rejected" {
+    var store = Store.init(std.testing.allocator, 1, 60_000, 80);
+    defer store.deinit();
+    const game = try store.start("group:g1", "lantern", "host", "gate");
+    var clock = clock_mod.ManualClock{};
+    try std.testing.expect(try store.begin(game, clock.clock()));
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+
+    try expectCorruptSnapshot("G game-1\thost\n");
+    try expectCorruptSnapshot("P 1 2 3 4 1\nZ leftover\n");
+    try expectCorruptSnapshot("Y missing-game\thost\t0\n");
+    try expectCorruptSnapshot("A missing-game\thost\tlook\n");
+    try expectCorruptSnapshot("Y game-1\thost\n");
+    try expectCorruptSnapshot("P nope 2 3 4 1\n");
+    try expectCorruptSnapshot("R missing-game\tlobby 1 2 3 4\t\t\t\t\n");
+    try expectCorruptSnapshot("R game-1\tlobby nope 2 3 4\t\t\t\t\n");
+    try expectCorruptSnapshot("R game-1\tlobby 1 2 3 4\t\t\t\tnope\n");
+
+    const bad_deadline = try replaceOnce(encoded, "action_collection 0 60000 ", "action_collection 0 nope ");
+    defer std.testing.allocator.free(bad_deadline);
+    try expectCorruptSnapshot(bad_deadline);
+
+    var restored = Store.init(std.testing.allocator, 99, 60_000, 80);
+    defer restored.deinit();
+    try restored.load(encoded);
+    try std.testing.expectEqual(@as(i64, 60_000), restored.get(game.key).?.deadline_ms);
 }
