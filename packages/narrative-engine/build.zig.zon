@@ -1,0 +1,16 @@
+.{
+    .name = .narrative_engine,
+    .version = "0.0.0",
+    .fingerprint = 0x98af0809aedebe26, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "fixtures",
+        "root.zig",
+        "tool_tree.zig",
+        "deliberation.zig",
+    },
+}
