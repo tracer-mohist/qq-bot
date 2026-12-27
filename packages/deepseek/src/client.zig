@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const sse = @import("sse.zig");
 const timeout_mod = @import("timeout.zig");
 const types = @import("types.zig");
+const fixtures = @import("fixtures.zig");
 
 pub const Timeouts = timeout_mod.Timeouts;
 
@@ -62,7 +63,7 @@ pub const OwnedCompletion = struct {
     }
 };
 
-pub const Client = struct {
+const Impl = struct {
     allocator: Allocator,
     inner_io: Io,
     timeout_io: timeout_mod.TimeoutIo,
@@ -74,12 +75,12 @@ pub const Client = struct {
     last_failure: Failure = .{},
     last_failure_message: std.ArrayList(u8) = .empty,
 
-    pub fn init(
+    fn init(
         allocator: Allocator,
         io: Io,
         environ: std.process.Environ,
         options: Options,
-    ) InitError!Client {
+    ) InitError!Impl {
         const api_key = try loadApiKey(allocator, environ);
         errdefer freeSecret(allocator, api_key);
 
@@ -89,7 +90,7 @@ pub const Client = struct {
         const base_url = try allocator.dupe(u8, trimTrailingSlash(options.base_url));
         errdefer allocator.free(base_url);
 
-        var client: Client = .{
+        var client: Impl = .{
             .allocator = allocator,
             .inner_io = io,
             .timeout_io = timeout_mod.TimeoutIo.init(io),
@@ -106,11 +107,11 @@ pub const Client = struct {
         return client;
     }
 
-    fn syncIo(self: *Client) void {
+    fn syncIo(self: *Impl) void {
         self.http.io = self.timeout_io.io();
     }
 
-    pub fn deinit(self: *Client) void {
+    fn deinit(self: *Impl) void {
         self.syncIo();
         self.http.deinit();
         freeSecret(self.allocator, self.authorization);
@@ -120,7 +121,7 @@ pub const Client = struct {
         self.* = undefined;
     }
 
-    pub fn chatCompletions(self: *Client, request: types.ChatRequest) Error!OwnedCompletion {
+    fn chatCompletions(self: *Impl, request: types.ChatRequest) Error!OwnedCompletion {
         var payload = request;
         payload.stream = false;
         payload.stream_options = null;
@@ -152,7 +153,7 @@ pub const Client = struct {
         }
     }
 
-    pub fn chatCompletionsStream(self: *Client, request: types.ChatRequest) Error!ChatStream {
+    fn chatCompletionsStream(self: *Impl, request: types.ChatRequest) Error!ChatStream {
         var payload = request;
         payload.stream = true;
 
@@ -168,7 +169,7 @@ pub const Client = struct {
             try self.openChat(body, exchange);
             if (exchange.response.head.status.class() == .success) {
                 self.timeout_io.armIdle(self.options.timeouts.idle);
-                return ChatStream.init(self, exchange);
+                return ChatStream.init(@ptrCast(self), exchange);
             }
 
             const raw = try self.readOpenBody(exchange);
@@ -185,7 +186,7 @@ pub const Client = struct {
         }
     }
 
-    fn postChat(self: *Client, body: []const u8, streaming: bool) Error!RawResponse {
+    fn postChat(self: *Impl, body: []const u8, streaming: bool) Error!RawResponse {
         var exchange: Exchange = undefined;
         try self.openChat(body, &exchange);
         defer exchange.deinit();
@@ -193,7 +194,7 @@ pub const Client = struct {
         return self.readOpenBody(&exchange);
     }
 
-    fn openChat(self: *Client, body: []const u8, exchange: *Exchange) Error!void {
+    fn openChat(self: *Impl, body: []const u8, exchange: *Exchange) Error!void {
         self.syncIo();
         self.timeout_io.reset();
         self.timeout_io.armConnect(self.options.timeouts.connect);
@@ -234,7 +235,7 @@ pub const Client = struct {
         exchange.response.request = &exchange.request;
     }
 
-    fn readOpenBody(self: *Client, exchange: *Exchange) Error!RawResponse {
+    fn readOpenBody(self: *Impl, exchange: *Exchange) Error!RawResponse {
         const status = exchange.response.head.status;
         const retry_after_seconds = parseRetryAfter(exchange.response.head);
         var transfer_buffer: [4096]u8 = undefined;
@@ -259,7 +260,7 @@ pub const Client = struct {
         };
     }
 
-    fn captureFailure(self: *Client, raw: RawResponse) Error!void {
+    fn captureFailure(self: *Impl, raw: RawResponse) Error!void {
         const kind = types.classifyStatus(raw.status) orelse .http_error;
         self.last_failure_message.clearRetainingCapacity();
 
@@ -283,16 +284,58 @@ pub const Client = struct {
         };
     }
 
-    fn sleepBeforeRetry(self: *Client, attempt: u8) Error!void {
+    fn sleepBeforeRetry(self: *Impl, attempt: u8) Error!void {
         const delay = retryDelay(self.options, self.last_failure.retry_after_seconds, attempt);
         Io.sleep(self.inner_io, delay, .awake) catch |err| return err;
     }
 
-    fn mapTransportError(self: *Client, err: anytype) Error {
+    fn mapTransportError(self: *Impl, err: anytype) Error {
         if (self.timeout_io.timed_out or err == error.Timeout or err == error.ConnectionTimedOut) {
             return error.Timeout;
         }
         return err;
+    }
+};
+
+fn asImpl(client: *Client) *Impl {
+    return @ptrCast(@alignCast(client));
+}
+
+fn asImplConst(client: *const Client) *const Impl {
+    return @ptrCast(@alignCast(client));
+}
+
+/// Opaque DeepSeek client. The API key and Authorization header stay private.
+pub const Client = opaque {
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        environ: std.process.Environ,
+        options: Options,
+    ) InitError!*Client {
+        const impl = try allocator.create(Impl);
+        errdefer allocator.destroy(impl);
+        impl.* = try Impl.init(allocator, io, environ, options);
+        return @ptrCast(impl);
+    }
+
+    pub fn deinit(self: *Client) void {
+        const impl = asImpl(self);
+        const allocator = impl.allocator;
+        impl.deinit();
+        allocator.destroy(impl);
+    }
+
+    pub fn lastFailure(self: *const Client) Failure {
+        return asImplConst(self).last_failure;
+    }
+
+    pub fn chatCompletions(self: *Client, request: types.ChatRequest) Error!OwnedCompletion {
+        return asImpl(self).chatCompletions(request);
+    }
+
+    pub fn chatCompletionsStream(self: *Client, request: types.ChatRequest) Error!ChatStream {
+        return asImpl(self).chatCompletionsStream(request);
     }
 };
 
@@ -310,18 +353,18 @@ pub const ChatStream = struct {
         return .{
             .client = client,
             .exchange = exchange,
-            .parser = sse.Parser.init(client.allocator),
-            .transfer_buffer = client.allocator.alloc(u8, 4096) catch &.{},
+            .parser = sse.Parser.init(asImpl(client).allocator),
+            .transfer_buffer = asImpl(client).allocator.alloc(u8, 4096) catch &.{},
         };
     }
 
     pub fn deinit(self: *ChatStream) void {
         if (self.pending_chunk) |*chunk| chunk.deinit();
         self.parser.deinit();
-        if (self.transfer_buffer.len > 0) self.client.allocator.free(self.transfer_buffer);
+        if (self.transfer_buffer.len > 0) asImpl(self.client).allocator.free(self.transfer_buffer);
         self.exchange.deinit();
-        self.client.allocator.destroy(self.exchange);
-        self.client.timeout_io.reset();
+        asImpl(self.client).allocator.destroy(self.exchange);
+        asImpl(self.client).timeout_io.reset();
         self.* = undefined;
     }
 
@@ -347,7 +390,7 @@ pub const ChatStream = struct {
                 }
                 const parsed = std.json.parseFromSlice(
                     types.ChatCompletionChunk,
-                    self.client.allocator,
+                    asImpl(self.client).allocator,
                     event.data,
                     .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
                 ) catch return error.InvalidResponse;
@@ -356,7 +399,7 @@ pub const ChatStream = struct {
             }
 
             var buf: [1024]u8 = undefined;
-            const n = reader.readSliceShort(&buf) catch |err| return self.client.mapTransportError(err);
+            const n = reader.readSliceShort(&buf) catch |err| return asImpl(self.client).mapTransportError(err);
             if (n == 0) {
                 if (!self.saw_done) return error.StreamTruncated;
                 self.finished = true;
@@ -677,7 +720,7 @@ fn mockUrl(mock: *MockServer) ![]u8 {
     return std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{mock.port()});
 }
 
-fn testClient(url: []const u8, options: Options) !Client {
+fn testClient(url: []const u8, options: Options) !*Client {
     var opts = options;
     opts.base_url = url;
     return Client.init(
@@ -689,10 +732,7 @@ fn testClient(url: []const u8, options: Options) !Client {
 }
 
 test "chatCompletions posts JSON and parses a successful response" {
-    const body =
-        \\{"id":"cmpl-ok","object":"chat.completion","created":1,"model":"deepseek-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"pong"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
-    ;
-    var mock = try MockServer.start(testing.io, &.{.{ .body = body }});
+    var mock = try MockServer.start(testing.io, &.{.{ .body = fixtures.completion }});
     defer mock.deinit();
     try mock.spawn();
 
@@ -713,9 +753,9 @@ test "chatCompletions posts JSON and parses a successful response" {
 
 test "HTTP 429 is retried and then surfaced as RateLimited" {
     var mock = try MockServer.start(testing.io, &.{
-        .{ .status = .too_many_requests, .body = "{\"error\":{\"message\":\"slow down\"}}", .retry_after = "0" },
-        .{ .status = .too_many_requests, .body = "{\"error\":{\"message\":\"slow down\"}}", .retry_after = "0" },
-        .{ .status = .too_many_requests, .body = "{\"error\":{\"message\":\"slow down\"}}", .retry_after = "0" },
+        .{ .status = .too_many_requests, .body = fixtures.rate_limit, .retry_after = "0" },
+        .{ .status = .too_many_requests, .body = fixtures.rate_limit, .retry_after = "0" },
+        .{ .status = .too_many_requests, .body = fixtures.rate_limit, .retry_after = "0" },
     });
     defer mock.deinit();
     try mock.spawn();
@@ -728,8 +768,8 @@ test "HTTP 429 is retried and then surfaced as RateLimited" {
     try testing.expectError(error.RateLimited, client.chatCompletions(.{
         .messages = &.{.{ .role = .user, .content = "ping" }},
     }));
-    try testing.expectEqual(@as(u16, 429), client.last_failure.status);
-    try testing.expectEqual(types.FailureKind.rate_limited, client.last_failure.kind.?);
+    try testing.expectEqual(@as(u16, 429), client.lastFailure().status);
+    try testing.expectEqual(types.FailureKind.rate_limited, client.lastFailure().kind.?);
     try testing.expectEqual(@as(usize, 3), mock.handled.load(.seq_cst));
 }
 
@@ -776,7 +816,7 @@ test "HTTP 503 is retried and then surfaced as ServerError" {
     try testing.expectError(error.ServerError, client.chatCompletions(.{
         .messages = &.{.{ .role = .user, .content = "ping" }},
     }));
-    try testing.expectEqual(types.FailureKind.server_error, client.last_failure.kind.?);
+    try testing.expectEqual(types.FailureKind.server_error, client.lastFailure().kind.?);
     try testing.expectEqual(@as(usize, 3), mock.handled.load(.seq_cst));
 }
 
@@ -797,21 +837,13 @@ test "HTTP 401 is not retried" {
         .messages = &.{.{ .role = .user, .content = "ping" }},
     }));
     try testing.expectEqual(@as(usize, 1), mock.handled.load(.seq_cst));
-    try testing.expect(std.mem.indexOf(u8, client.last_failure.message, "unit-test-key") == null);
-    try testing.expect(std.mem.indexOf(u8, client.last_failure.message, "[redacted]") != null);
+    try testing.expect(std.mem.indexOf(u8, client.lastFailure().message, "unit-test-key") == null);
+    try testing.expect(std.mem.indexOf(u8, client.lastFailure().message, "[redacted]") != null);
 }
 
 test "streaming parser accepts one-byte HTTP chunks and keep-alive comments" {
-    const sse_body =
-        ": keep-alive\n\n" ++
-        "data: {\"id\":\"cmpl-s\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n" ++
-        "data: {\"id\":\"cmpl-s\",\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n" ++
-        "data: {\"id\":\"cmpl-s\",\"choices\":[{\"delta\":{}," ++
-        "\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":3}}\n\n" ++
-        "data: [DONE]\n\n";
-
     var mock = try MockServer.start(testing.io, &.{.{
-        .body = sse_body,
+        .body = fixtures.sse_completion,
         .content_type = "text/event-stream",
         .stream_bytes = true,
     }});
@@ -899,10 +931,7 @@ test "stream idle timeout fires when the body stalls" {
 }
 
 test "chatCompletions sends tools and parses tool_calls" {
-    const body =
-        \\{"id":"cmpl-tools","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}
-    ;
-    var mock = try MockServer.start(testing.io, &.{.{ .body = body }});
+    var mock = try MockServer.start(testing.io, &.{.{ .body = fixtures.tool_calls }});
     defer mock.deinit();
     try mock.spawn();
 
@@ -1081,7 +1110,7 @@ test "non-numeric Retry-After is ignored" {
     try testing.expectError(error.RateLimited, client.chatCompletions(.{
         .messages = &.{.{ .role = .user, .content = "ping" }},
     }));
-    try testing.expect(client.last_failure.retry_after_seconds == null);
+    try testing.expect(client.lastFailure().retry_after_seconds == null);
 }
 
 test "request timeout is not retried" {
@@ -1153,8 +1182,8 @@ test "HTTP error diagnostics redact every API key occurrence" {
     try testing.expectError(error.Unauthorized, client.chatCompletions(.{
         .messages = &.{.{ .role = .user, .content = "ping" }},
     }));
-    try testing.expect(std.mem.indexOf(u8, client.last_failure.message, "unit-test-key") == null);
-    try testing.expectEqualStrings("[redacted] leaked [redacted]", client.last_failure.message);
+    try testing.expect(std.mem.indexOf(u8, client.lastFailure().message, "unit-test-key") == null);
+    try testing.expectEqualStrings("[redacted] leaked [redacted]", client.lastFailure().message);
 }
 
 test "streaming tool-call arguments assemble across one-byte chunks" {
@@ -1195,4 +1224,101 @@ test "streaming tool-call arguments assemble across one-byte chunks" {
     try testing.expectEqualStrings("call_1", assembler.calls.items[0].id.items);
     try testing.expectEqualStrings("lookup", assembler.calls.items[0].name.items);
     try testing.expectEqualStrings("{\"q\":\"x\"}", assembler.calls.items[0].arguments.items);
+}
+
+test "HTTP 402 is not retried and surfaces InsufficientBalance" {
+    var mock = try MockServer.start(testing.io, &.{
+        .{
+            .status = .payment_required,
+            .body = "{\"error\":{\"message\":\"balance unit-test-key empty\"}}",
+        },
+        .{ .body = fixtures.completion },
+    });
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_retries = 2 });
+    defer client.deinit();
+
+    try testing.expectError(error.InsufficientBalance, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+    try testing.expectEqual(@as(usize, 1), mock.handled.load(.seq_cst));
+    try testing.expectEqual(@as(u16, 402), client.lastFailure().status);
+    try testing.expectEqual(types.FailureKind.insufficient_balance, client.lastFailure().kind.?);
+    try testing.expect(std.mem.indexOf(u8, client.lastFailure().message, "unit-test-key") == null);
+    try testing.expect(std.mem.indexOf(u8, client.lastFailure().message, "[redacted]") != null);
+}
+
+test "HTTP 200 with a non-JSON body returns InvalidResponse" {
+    var mock = try MockServer.start(testing.io, &.{.{ .body = "not-json" }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    try testing.expectError(error.InvalidResponse, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+}
+
+test "HTTP 200 with truncated JSON returns InvalidResponse" {
+    var mock = try MockServer.start(testing.io, &.{.{ .body = "{\"id\":\"cmpl-cut\"" }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    try testing.expectError(error.InvalidResponse, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
+}
+
+test "stream EOF without DONE returns StreamTruncated" {
+    const sse_body =
+        "data: {\"id\":\"cmpl-s\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+    var mock = try MockServer.start(testing.io, &.{.{
+        .body = sse_body,
+        .content_type = "text/event-stream",
+    }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{});
+    defer client.deinit();
+
+    var stream = try client.chatCompletionsStream(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+        .thinking = .{ .type = .disabled },
+    });
+    defer stream.deinit();
+
+    const first = (try stream.next()).?;
+    try testing.expectEqualStrings("Hel", first.choices[0].delta.content.?);
+    try testing.expectError(error.StreamTruncated, stream.next());
+}
+
+test "oversized completion body returns ResponseTooLarge" {
+    var mock = try MockServer.start(testing.io, &.{.{ .body = fixtures.completion }});
+    defer mock.deinit();
+    try mock.spawn();
+
+    const url = try mockUrl(&mock);
+    defer testing.allocator.free(url);
+    var client = try testClient(url, .{ .max_response_bytes = 16 });
+    defer client.deinit();
+
+    try testing.expectError(error.ResponseTooLarge, client.chatCompletions(.{
+        .messages = &.{.{ .role = .user, .content = "ping" }},
+    }));
 }

@@ -12,6 +12,7 @@ pub const sse = @import("sse.zig");
 pub const types = @import("types.zig");
 pub const timeout = @import("timeout.zig");
 pub const client = @import("client.zig");
+pub const fixtures = @import("fixtures.zig");
 
 pub const Client = client.Client;
 pub const Options = client.Options;
@@ -35,4 +36,5 @@ test {
     _ = types;
     _ = timeout;
     _ = client;
+    _ = fixtures;
 }
