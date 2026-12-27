@@ -158,3 +158,35 @@ test "render rejects unknown or unused placeholders" {
     try std.testing.expectError(error.UnknownPlaceholder, render(allocator, "hello {{name}}", .{}));
     try std.testing.expectError(error.UnusedPlaceholder, render(allocator, "hello", .{ .name = "qq" }));
 }
+
+test "render inserts hostile placeholder values without rescanning" {
+    const allocator = std.testing.allocator;
+
+    const braced = try render(allocator, "name={{name}}", .{ .name = "{{inject}}" });
+    defer allocator.free(braced);
+    try std.testing.expectEqualStrings("name={{inject}}", braced);
+
+    const multiline = try render(allocator, "cmd={{name}}", .{ .name = "line1\nline2" });
+    defer allocator.free(multiline);
+    try std.testing.expectEqualStrings("cmd=line1\nline2", multiline);
+
+    const empty = try render(allocator, "cmd={{name}}!", .{ .name = "" });
+    defer allocator.free(empty);
+    try std.testing.expectEqualStrings("cmd=!", empty);
+}
+
+test "render frees partial output when a later placeholder fails" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(
+        error.UnknownPlaceholder,
+        render(allocator, "a {{name}} b {{missing}}", .{ .name = "x" }),
+    );
+}
+
+test "render reports OutOfMemory without leaking" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        render(failing.allocator(), "hello {{name}}", .{ .name = "qq" }),
+    );
+}

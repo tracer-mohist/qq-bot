@@ -50,3 +50,30 @@ test "format fills typed placeholders without leftover markers" {
     defer allocator.free(help);
     try std.testing.expectEqualStrings(text(.copy_help), help);
 }
+
+test "format round-trips hostile placeholder values" {
+    const allocator = std.testing.allocator;
+
+    const braced_name = "{{inject}}";
+    const prompt = try format(allocator, .prompt_system, .{ .bot_name = braced_name });
+    defer allocator.free(prompt);
+    try std.testing.expect(std.mem.find(u8, prompt, braced_name) != null);
+
+    const multiline = "line1\nline2";
+    const unknown = try format(allocator, .copy_unknown_command, .{ .command = multiline });
+    defer allocator.free(unknown);
+    try std.testing.expect(std.mem.find(u8, unknown, multiline) != null);
+
+    const empty = try format(allocator, .copy_unknown_command, .{ .command = "" });
+    defer allocator.free(empty);
+    try std.testing.expect(std.mem.find(u8, empty, "{{command}}") == null);
+    try std.testing.expectEqual(text(.copy_unknown_command).len - "{{command}}".len, empty.len);
+}
+
+test "format reports OutOfMemory without leaking" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        format(failing.allocator(), .copy_unknown_command, .{ .command = "/x" }),
+    );
+}
