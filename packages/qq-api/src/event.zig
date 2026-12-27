@@ -186,6 +186,17 @@ pub const ParsedPayload = struct {
     }
 };
 
+pub const ConversationKind = enum {
+    c2c,
+    group,
+};
+
+/// Protocol identity for a conversation. The app owns routing and durable keys.
+pub const Conversation = struct {
+    kind: ConversationKind,
+    id: []const u8,
+};
+
 pub const ParsedEvent = struct {
     arena: *std.heap.ArenaAllocator,
     event: Event,
@@ -197,6 +208,32 @@ pub const ParsedEvent = struct {
         self.arena.deinit();
         allocator.destroy(self.arena);
         self.* = undefined;
+    }
+
+    pub fn msgId(self: *const ParsedEvent) ?[]const u8 {
+        return switch (self.event) {
+            .c2c_message_create => |msg| msg.id,
+            .group_at_message_create, .group_message_create => |msg| msg.id,
+            else => null,
+        };
+    }
+
+    pub fn msgIdx(self: *const ParsedEvent) ?[]const u8 {
+        return switch (self.event) {
+            .c2c_message_create => |msg| sceneValue(msg.message_scene, "msg_idx"),
+            .group_at_message_create, .group_message_create => |msg| sceneValue(msg.message_scene, "msg_idx"),
+            else => null,
+        };
+    }
+
+    pub fn conversation(self: *const ParsedEvent) ?Conversation {
+        return switch (self.event) {
+            .c2c_message_create => |msg| if (msg.author.user_openid) |id| .{ .kind = .c2c, .id = id } else null,
+            .group_at_message_create, .group_message_create => |msg| .{ .kind = .group, .id = msg.group_openid },
+            .friend_add, .friend_del, .c2c_msg_reject, .c2c_msg_receive => |ev| if (ev.openid) |id| .{ .kind = .c2c, .id = id } else null,
+            .group_add_robot, .group_del_robot => |ev| if (ev.group_openid) |id| .{ .kind = .group, .id = id } else null,
+            .unknown => null,
+        };
     }
 };
 
@@ -288,6 +325,9 @@ test "parse C2C text event" {
     try std.testing.expectEqualStrings("USER", msg.author.user_openid.?);
     try std.testing.expectEqualStrings("hello", msg.content);
     try std.testing.expectEqualStrings("REFIDX_1==", sceneValue(msg.message_scene, "msg_idx").?);
+    try std.testing.expectEqualStrings("ROBOT1.0_abc", parsed.msgId().?);
+    try std.testing.expectEqualStrings("REFIDX_1==", parsed.msgIdx().?);
+    try std.testing.expectEqualStrings("USER", parsed.conversation().?.id);
 }
 
 test "parse group at message" {

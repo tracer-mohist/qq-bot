@@ -1,0 +1,1 @@
+{"id":"evt-group","op":0,"s":3,"t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"ROBOT1.0_grp","author":{"member_openid":"MEMBEROPENID","member_role":"member","username":"Ming"},"content":"/ping","group_openid":"GROUPOPENID","message_type":0,"message_scene":{"ext":["msg_idx=REFIDX_GRP"]},"mentions":[{"member_openid":"BOT","bot":true}]}}

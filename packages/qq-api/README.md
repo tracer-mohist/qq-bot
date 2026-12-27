@@ -15,6 +15,30 @@ It covers:
 
 This library does not depend on `packages/deepseek`, `packages/bot-content`, `apps/qq-bot`, or `internal/repo-check`.
 
+## Public API
+
+Import the module as `qq_api`. The root re-exports the typed surface used by `apps/qq-bot` and `internal/e2e-sim`:
+
+- `Credentials`, `credentialsFromMap`, `Session`
+- `parseEvent`, `ParsedEvent`, `C2cMessage`, `GroupMessage`
+- `ParsedEvent.msgId`, `ParsedEvent.msgIdx`, `ParsedEvent.conversation`, and dispatch `sequence`
+- `rest.Client` send and reply helpers, plus `ReplySeq` for `(msg_id, msg_seq)`
+- `gateway.Gateway` Identify, Heartbeat, Resume, and reconnect
+- `webhook.handle` and `webhook.Server` as the optional callback transport
+- `redact` for log-safe credential scrubbing
+
+Durable dedupe, journals, and conversation actors stay in the application. This package only exposes `event_id`, `msg_id`, `msg_idx`, and gateway `s`.
+
+## Fixtures
+
+`packages/qq-api/src/fixtures/` holds JSON samples with no credentials. The same bytes are embedded as `qq_api.fixtures`:
+
+- `token_ok.json`, `token_rejected.json`
+- `gateway_hello.json`, `gateway_ready.json`
+- `c2c_message_create.json`, `group_at_message_create.json`
+- `webhook_validation.json`
+- `rest_send_ok.json`, `rest_token_expired.json`
+
 ## Credentials
 
 Load QQ credentials from the environment:

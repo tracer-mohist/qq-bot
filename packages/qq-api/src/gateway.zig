@@ -121,7 +121,7 @@ pub const Gateway = struct {
         try sock.writeText(self.io, text);
     }
 
-    fn handlePayload(self: *Gateway, sock: *Socket, bytes: []const u8) !void {
+    fn handlePayload(self: *Gateway, sock: ?*Socket, bytes: []const u8) !void {
         var parsed = try event.parsePayload(self.allocator, bytes);
         defer parsed.deinit();
         if (parsed.payload.s) |seq| self.last_seq = seq;
@@ -132,7 +132,8 @@ pub const Gateway = struct {
             .heartbeat => {
                 const beat = try encodeHeartbeat(self.allocator, self.last_seq);
                 defer self.allocator.free(beat);
-                try self.writeText(sock, beat);
+                const socket = sock orelse return error.MissingSocket;
+                try self.writeText(socket, beat);
             },
             .reconnect => return error.ReconnectRequested,
             .invalid_session => {
@@ -537,10 +538,80 @@ test "hello identify heartbeat resume payloads" {
     defer std.testing.allocator.free(beat);
     try std.testing.expectEqualStrings("{\"op\":1,\"d\":7}", beat);
 
+    const beat_null = try encodeHeartbeat(std.testing.allocator, null);
+    defer std.testing.allocator.free(beat_null);
+    try std.testing.expectEqualStrings("{\"op\":1,\"d\":null}", beat_null);
+
     const resume_payload = try encodeResume(std.testing.allocator, "tok", "sess", 7);
     defer std.testing.allocator.free(resume_payload);
     try std.testing.expect(std.mem.indexOf(u8, resume_payload, "\"op\":6") != null);
     try std.testing.expect(std.mem.indexOf(u8, resume_payload, "sess") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resume_payload, "\"seq\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resume_payload, "QQBot tok") != null);
+
+    const resume_null = try encodeResume(std.testing.allocator, "tok", "sess", null);
+    defer std.testing.allocator.free(resume_null);
+    try std.testing.expect(std.mem.indexOf(u8, resume_null, "\"seq\":null") != null);
+}
+
+fn testGateway() Gateway {
+    return .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .http = undefined,
+        .tokens = undefined,
+        .api_base = "http://127.0.0.1",
+        .options = .{},
+    };
+}
+
+test "READY stores session and sequence for later resume" {
+    var gw = testGateway();
+    defer gw.deinit();
+
+    try gw.handlePayload(null, "{\"op\":0,\"s\":4,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-9\"}}");
+    try std.testing.expectEqualStrings("sess-9", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 4), gw.last_seq);
+
+    try gw.handlePayload(null, "{\"op\":0,\"s\":5,\"t\":\"RESUMED\",\"d\":{}}");
+    try std.testing.expectEqualStrings("sess-9", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 5), gw.last_seq);
+}
+
+test "reconnect opcode keeps session for resume" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    try std.testing.expectError(error.ReconnectRequested, gw.handlePayload(null, "{\"op\":7}"));
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 1), gw.last_seq);
+}
+
+test "invalid session false clears resume state" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":3,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-3\"}}");
+    try std.testing.expectError(error.InvalidSession, gw.handlePayload(null, "{\"op\":9,\"d\":false}"));
+    try std.testing.expect(gw.session_id == null);
+    try std.testing.expect(gw.last_seq == null);
+}
+
+test "invalid session true keeps resume state" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":8,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-8\"}}");
+    try std.testing.expectError(error.InvalidSession, gw.handlePayload(null, "{\"op\":9,\"d\":true}"));
+    try std.testing.expectEqualStrings("sess-8", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 8), gw.last_seq);
+}
+
+test "invalid session without boolean clears resume state" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":2,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-2\"}}");
+    try std.testing.expectError(error.InvalidSession, gw.handlePayload(null, "{\"op\":9,\"d\":null}"));
+    try std.testing.expect(gw.session_id == null);
+    try std.testing.expect(gw.last_seq == null);
 }
 
 test "intent covers C2C and group at messages" {
@@ -647,4 +718,256 @@ test "local gateway mock identify and dispatch" {
     defer group_event.deinit();
     try std.testing.expect(group_event.event == .group_at_message_create);
     try std.testing.expect(state.saw_identify.load(.acquire));
+}
+
+const ResumeScenario = enum {
+    reconnect_then_resume,
+    invalid_then_identify,
+    invalid_then_resume,
+};
+
+const ResumeMock = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    port: u16 = 0,
+    scenario: ResumeScenario,
+    stop: std.atomic.Value(bool) = .init(false),
+    ws_hits: std.atomic.Value(u32) = .init(0),
+    saw_identify: std.atomic.Value(bool) = .init(false),
+    saw_resume: std.atomic.Value(bool) = .init(false),
+    resume_has_session: std.atomic.Value(bool) = .init(false),
+    resume_has_seq: std.atomic.Value(bool) = .init(false),
+};
+
+fn resumeMockServe(state: *ResumeMock) void {
+    while (!state.stop.load(.acquire)) {
+        const stream = state.server.accept(state.io) catch return;
+        handleResumeMock(state, stream) catch {};
+        stream.close(state.io);
+    }
+}
+
+fn handleResumeMock(state: *ResumeMock, stream: std.Io.net.Stream) !void {
+    var recv_buf: [8192]u8 = undefined;
+    var send_buf: [8192]u8 = undefined;
+    var reader = stream.reader(state.io, &recv_buf);
+    var writer = stream.writer(state.io, &send_buf);
+    var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+
+    while (true) {
+        var request = try http_server.receiveHead();
+        const upgrade = request.upgradeRequested();
+        switch (upgrade) {
+            .websocket => |key_opt| {
+                const key = key_opt orelse return error.MissingKey;
+                var ws = try request.respondWebSocket(.{ .key = key });
+                try ws.flush();
+                try serveResumeSocket(state, &ws);
+                return;
+            },
+            else => {},
+        }
+
+        if (std.mem.eql(u8, request.head.target, "/app/getAppAccessToken")) {
+            try request.respond("{\"access_token\":\"tok_live\",\"expires_in\":\"7200\"}", .{
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+            return;
+        }
+        if (std.mem.eql(u8, request.head.target, "/gateway")) {
+            var body_buf: [96]u8 = undefined;
+            const body = try std.fmt.bufPrint(&body_buf, "{{\"url\":\"ws://127.0.0.1:{d}/\"}}", .{state.port});
+            try request.respond(body, .{
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+            return;
+        }
+        try request.respond("not found", .{ .status = .not_found, .keep_alive = false });
+        return;
+    }
+}
+
+fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
+    const hit = state.ws_hits.fetchAdd(1, .acq_rel);
+    try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":100}}", .text);
+    const first = try ws.readSmallMessage();
+    if (std.mem.indexOf(u8, first.data, "\"op\":2") != null) {
+        state.saw_identify.store(true, .release);
+    }
+    if (std.mem.indexOf(u8, first.data, "\"op\":6") != null) {
+        state.saw_resume.store(true, .release);
+        if (std.mem.indexOf(u8, first.data, "sess-1") != null) {
+            state.resume_has_session.store(true, .release);
+        }
+        if (std.mem.indexOf(u8, first.data, "\"seq\":1") != null) {
+            state.resume_has_seq.store(true, .release);
+        }
+    }
+
+    if (hit == 0) {
+        try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
+        switch (state.scenario) {
+            .reconnect_then_resume => try ws.writeMessage("{\"op\":7}", .text),
+            .invalid_then_identify => try ws.writeMessage("{\"op\":9,\"d\":false}", .text),
+            .invalid_then_resume => try ws.writeMessage("{\"op\":9,\"d\":true}", .text),
+        }
+        while (true) {
+            _ = ws.readSmallMessage() catch break;
+        }
+        return;
+    }
+
+    try ws.writeMessage("{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}", .text);
+}
+
+fn startResumeMock(state: *ResumeMock) !u16 {
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    state.server = try addr.listen(state.io, .{ .reuse_address = true });
+    state.port = state.server.socket.address.getPort();
+    return state.port;
+}
+
+fn stopResumeMock(state: *ResumeMock, thread: std.Thread) void {
+    state.stop.store(true, .release);
+    if (std.Io.net.IpAddress.parseIp4("127.0.0.1", state.port)) |wake| {
+        if (wake.connect(state.io, .{ .mode = .stream })) |stream| stream.close(state.io) else |_| {}
+    } else |_| {}
+    thread.join();
+}
+
+test "gateway reconnect then resume uses stored session" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{},
+    };
+    defer gw.deinit();
+
+    try std.testing.expectError(error.ReconnectRequested, gw.runOnce());
+    try std.testing.expect(state.saw_identify.load(.acquire));
+    try std.testing.expect(!state.saw_resume.load(.acquire));
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 1), gw.last_seq);
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expect(state.saw_resume.load(.acquire));
+    try std.testing.expect(state.resume_has_session.load(.acquire));
+    try std.testing.expect(state.resume_has_seq.load(.acquire));
+}
+
+test "non-resumable invalid session identifies again" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .invalid_then_identify,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{},
+    };
+    defer gw.deinit();
+
+    try std.testing.expectError(error.InvalidSession, gw.runOnce());
+    try std.testing.expect(gw.session_id == null);
+    try std.testing.expect(state.saw_identify.load(.acquire));
+
+    state.saw_identify.store(false, .release);
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expect(state.saw_identify.load(.acquire));
+    try std.testing.expect(!state.saw_resume.load(.acquire));
+}
+
+test "resumable invalid session resumes on reconnect" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .invalid_then_resume,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{},
+    };
+    defer gw.deinit();
+
+    try std.testing.expectError(error.InvalidSession, gw.runOnce());
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expect(state.saw_resume.load(.acquire));
+    try std.testing.expect(state.resume_has_session.load(.acquire));
 }

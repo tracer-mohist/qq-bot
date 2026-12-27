@@ -1,0 +1,1 @@
+{"id":"evt-c2c","op":0,"s":2,"t":"C2C_MESSAGE_CREATE","d":{"id":"ROBOT1.0_c2c","author":{"id":"USER","user_openid":"USEROPENID","username":"","bot":false},"content":"hello","message_type":0,"message_scene":{"source":"default","ext":["msg_idx=REFIDX_C2C"]},"timestamp":"2026-07-21T10:00:00+08:00"}}

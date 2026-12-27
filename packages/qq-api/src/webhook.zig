@@ -308,6 +308,186 @@ test "dispatch rejects missing or bad signatures" {
     }));
 }
 
+test "webhook rejects truncated signature and missing timestamp pair" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(secret, ts, body, &hex);
+
+    try std.testing.expectError(error.InvalidSignatureLength, handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = hex[0..64],
+        .timestamp = ts,
+        .body = body,
+    }));
+
+    try std.testing.expectError(error.MissingSignature, handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = &hex,
+        .body = body,
+    }));
+
+    try std.testing.expectError(error.MissingSignature, handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, .{
+        .timestamp = ts,
+        .body = body,
+    }));
+}
+
+test "webhook rejects tampered body wrong secret and high signature bits" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(secret, ts, body, &hex);
+
+    try std.testing.expectError(error.SignatureRejected, handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"HELLO\",\"author\":{\"user_openid\":\"U\"}}}",
+    }));
+
+    try std.testing.expectError(error.SignatureRejected, handle(std.testing.allocator, std.testing.io, .{
+        .secret = "XXXXXXXXXXXXXXXX",
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .body = body,
+    }));
+
+    var raw: [sign.signature_length]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&raw, &hex);
+    raw[sign.signature_length - 1] |= 0b11100000;
+    const flipped = std.fmt.bytesToHex(raw, .lower);
+    try std.testing.expectError(error.SignatureRejected, handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = &flipped,
+        .timestamp = ts,
+        .body = body,
+    }));
+}
+
+test "webhook rejects timestamp skew and invalid timestamp" {
+    const io = std.testing.io;
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    const now = std.Io.Timestamp.now(io, .real).toSeconds();
+    var old_buf: [32]u8 = undefined;
+    const old_ts = try std.fmt.bufPrint(&old_buf, "{d}", .{now - 1000});
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(secret, old_ts, body, &hex);
+
+    try std.testing.expectError(error.TimestampSkew, handle(std.testing.allocator, io, .{
+        .secret = secret,
+        .max_skew_seconds = 300,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = old_ts,
+        .body = body,
+    }));
+
+    try std.testing.expectError(error.InvalidTimestamp, handle(std.testing.allocator, io, .{
+        .secret = secret,
+        .max_skew_seconds = 300,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = "not-a-time",
+        .body = body,
+    }));
+}
+
+test "webhook app_id mismatch and matching app_id" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"GROUP_AT_MESSAGE_CREATE\",\"d\":{\"id\":\"m2\",\"content\":\"yo\",\"group_openid\":\"G\",\"author\":{\"member_openid\":\"M\"}}}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(secret, ts, body, &hex);
+
+    var mismatch = try handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .app_id = "app-expected",
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .app_id = "app-other",
+        .body = body,
+    });
+    defer mismatch.deinit(std.testing.allocator);
+    try std.testing.expectEqual(std.http.Status.unauthorized, mismatch.status);
+
+    var seen_group = false;
+    const Ctx = struct {
+        fn onEvent(ctx: ?*anyopaque, parsed: *event.ParsedEvent) bool {
+            const flag: *bool = @ptrCast(@alignCast(ctx.?));
+            flag.* = parsed.event == .group_at_message_create;
+            return true;
+        }
+    };
+    var matched = try handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .app_id = "app-expected",
+        .max_skew_seconds = 0,
+        .handler = Ctx.onEvent,
+        .handler_ctx = &seen_group,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .app_id = "app-expected",
+        .body = body,
+    });
+    defer matched.deinit(std.testing.allocator);
+    try std.testing.expect(seen_group);
+    try std.testing.expectEqualStrings("{\"op\":12,\"d\":0}", matched.body);
+}
+
+test "webhook handler failure acks with d=1" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(secret, ts, body, &hex);
+
+    const Ctx = struct {
+        fn onEvent(_: ?*anyopaque, _: *event.ParsedEvent) bool {
+            return false;
+        }
+    };
+    var response = try handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+        .handler = Ctx.onEvent,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .body = body,
+    });
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("{\"op\":12,\"d\":1}", response.body);
+}
+
+test "webhook heartbeat opcode returns seq ack" {
+    var response = try handle(std.testing.allocator, std.testing.io, .{
+        .secret = "DG5g3B4j9X2KOErG",
+        .max_skew_seconds = 0,
+    }, .{ .body = "{\"op\":1,\"d\":9}" });
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("{\"op\":11,\"d\":9}", response.body);
+}
+
 test "http server accepts a signed dispatch" {
     const io = std.testing.io;
     const secret = "DG5g3B4j9X2KOErG";
@@ -352,4 +532,44 @@ test "http server accepts a signed dispatch" {
     });
     try std.testing.expectEqual(std.http.Status.ok, result.status);
     try std.testing.expectEqualStrings("{\"op\":12,\"d\":0}", response_writer.written());
+}
+
+test "http server rejects a bad signature" {
+    const io = std.testing.io;
+    const secret = "DG5g3B4j9X2KOErG";
+    var server = try Server.listen(std.testing.allocator, io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, "127.0.0.1", 0);
+    const bound = server.port();
+    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    defer {
+        server.stop();
+        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
+            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        } else |_| {}
+        thread.join();
+    }
+
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{bound});
+    var response_writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer response_writer.deinit();
+    const zeros: [128]u8 = @splat('0');
+    const result = try http.fetch(.{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = body,
+        .response_writer = &response_writer.writer,
+        .extra_headers = &.{
+            .{ .name = "X-Signature-Ed25519", .value = &zeros },
+            .{ .name = "X-Signature-Timestamp", .value = "1725442341" },
+            .{ .name = "content-type", .value = "application/json" },
+        },
+        .keep_alive = false,
+    });
+    try std.testing.expectEqual(std.http.Status.unauthorized, result.status);
 }

@@ -133,6 +133,24 @@ test "verify rejects bad hex and empty secret" {
     try std.testing.expectError(error.InvalidSignatureEncoding, verify("secretsecretsecretsecretsecret12", "1", "{}", &long));
 }
 
+test "verify rejects truncated hex wrong secret and high bits" {
+    const secret = "naOC0ocQE3shWLAfffVLB1rhYPG7";
+    const ts = "1725442341";
+    const body = "{\"op\":0}";
+    var hex: [signature_hex_length]u8 = undefined;
+    try signHex(secret, ts, body, &hex);
+
+    try std.testing.expectError(error.InvalidSignatureLength, verify(secret, ts, body, hex[0..64]));
+    try std.testing.expectError(error.SignatureRejected, verify("other-secret-value-32bytes!!", ts, body, &hex));
+    try std.testing.expectError(error.SignatureRejected, verify(secret, "1725442342", body, &hex));
+
+    var raw: [signature_length]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&raw, &hex);
+    raw[signature_length - 1] |= 0b11100000;
+    const flipped = std.fmt.bytesToHex(raw, .lower);
+    try std.testing.expectError(error.SignatureRejected, verify(secret, ts, body, &flipped));
+}
+
 test "published 2024 event signature sample does not verify" {
     // The official sign.html sample lists this hex for the given secret, body,
     // and timestamp. Zig 0.17.1 Ed25519 verification fails for that tuple, while

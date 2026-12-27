@@ -8,9 +8,18 @@ const std = @import("std");
 pub const default_api_base = "https://api.bot.qq.com";
 pub const refresh_skew_seconds: i64 = 60;
 
+pub const redacted_label = "[redacted]";
+
 pub const Credentials = struct {
     app_id: []const u8,
     client_secret: []const u8,
+
+    pub fn format(self: Credentials, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("Credentials{{ .app_id = {s}, .client_secret = {s} }}", .{
+            self.app_id,
+            redacted_label,
+        });
+    }
 };
 
 pub const env_id_name = "QQ_BOT_APP_ID";
@@ -26,6 +35,13 @@ pub fn credentialsFromMap(map: *const std.process.Environ.Map) error{MissingCred
 pub const Token = struct {
     access_token: []const u8,
     expires_in: u64,
+
+    pub fn format(self: Token, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("Token{{ .access_token = {s}, .expires_in = {d} }}", .{
+            redacted_label,
+            self.expires_in,
+        });
+    }
 };
 
 pub const FetchedToken = struct {
@@ -177,6 +193,34 @@ fn jsonInt(value: std.json.Value) ?i64 {
     };
 }
 
+/// Replace every occurrence of each secret with `[redacted]`.
+/// Empty secrets are ignored so callers can pass optional values.
+pub fn redact(allocator: std.mem.Allocator, input: []const u8, secrets: []const []const u8) ![]u8 {
+    var current = try allocator.dupe(u8, input);
+    errdefer allocator.free(current);
+    for (secrets) |secret| {
+        if (secret.len == 0) continue;
+        while (std.mem.indexOf(u8, current, secret)) |idx| {
+            const next_len = current.len - secret.len + redacted_label.len;
+            const next = try allocator.alloc(u8, next_len);
+            @memcpy(next[0..idx], current[0..idx]);
+            @memcpy(next[idx..][0..redacted_label.len], redacted_label);
+            @memcpy(next[idx + redacted_label.len ..], current[idx + secret.len ..]);
+            allocator.free(current);
+            current = next;
+        }
+    }
+    return current;
+}
+
+pub fn containsSecret(haystack: []const u8, secrets: []const []const u8) bool {
+    for (secrets) |secret| {
+        if (secret.len == 0) continue;
+        if (std.mem.indexOf(u8, haystack, secret) != null) return true;
+    }
+    return false;
+}
+
 test "parse token success with string expires_in" {
     const parsed = try parseTokenResponse(std.testing.allocator,
         \\{"access_token":"tok_abc","expires_in":"7200"}
@@ -218,4 +262,42 @@ test "parse token business error on HTTP-equivalent body" {
     try std.testing.expectError(error.MissingAccessToken, parseTokenResponse(std.testing.allocator,
         \\{"expires_in":"7200"}
     ));
+}
+
+test "credentials and token formatters redact secrets" {
+    const creds: Credentials = .{
+        .app_id = "app-1",
+        .client_secret = "super-secret-value",
+    };
+    var cred_buf: [160]u8 = undefined;
+    const cred_text = try std.fmt.bufPrint(&cred_buf, "{f}", .{creds});
+    try std.testing.expect(std.mem.indexOf(u8, cred_text, "super-secret-value") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cred_text, redacted_label) != null);
+    try std.testing.expect(std.mem.indexOf(u8, cred_text, "app-1") != null);
+
+    const tok: Token = .{ .access_token = "tok_live_secret", .expires_in = 7200 };
+    var tok_buf: [128]u8 = undefined;
+    const tok_text = try std.fmt.bufPrint(&tok_buf, "{f}", .{tok});
+    try std.testing.expect(std.mem.indexOf(u8, tok_text, "tok_live_secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tok_text, redacted_label) != null);
+    try std.testing.expect(std.mem.indexOf(u8, tok_text, "7200") != null);
+}
+
+test "redact replaces secrets and leaves surrounding text" {
+    const raw = "auth QQBot tok_live_secret secret=super-secret-value";
+    const cleaned = try redact(std.testing.allocator, raw, &.{
+        "tok_live_secret",
+        "super-secret-value",
+        "",
+    });
+    defer std.testing.allocator.free(cleaned);
+    try std.testing.expect(!containsSecret(cleaned, &.{ "tok_live_secret", "super-secret-value" }));
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "auth QQBot ") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, cleaned, redacted_label));
+}
+
+test "redact handles repeated secrets" {
+    const cleaned = try redact(std.testing.allocator, "aa-aa-aa", &.{"aa"});
+    defer std.testing.allocator.free(cleaned);
+    try std.testing.expectEqualStrings("[redacted]-[redacted]-[redacted]", cleaned);
 }

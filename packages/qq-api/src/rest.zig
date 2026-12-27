@@ -95,6 +95,19 @@ pub const Error = error{
     InvalidResponse,
 };
 
+/// Incrementing `msg_seq` values for replies that share a `msg_id`.
+/// QQ deduplicates on the pair `(msg_id, msg_seq)`.
+pub const ReplySeq = struct {
+    next_seq: i32 = 1,
+
+    pub fn next(self: *ReplySeq) i32 {
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        if (self.next_seq < 1) self.next_seq = 1;
+        return seq;
+    }
+};
+
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -326,6 +339,26 @@ test "encode text C2C body omits nulls" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"msg_seq\":1") != null);
 }
 
+test "encode quote reply includes message_reference" {
+    const json = try encodeJson(std.testing.allocator, OutgoingMessage{
+        .msg_type = 0,
+        .content = "quoted-reply",
+        .msg_id = "ROBOT1.0_x",
+        .msg_seq = 2,
+        .message_reference = .{ .message_id = "REFIDX_1==" },
+    });
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"message_id\":\"REFIDX_1==\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"msg_seq\":2") != null);
+}
+
+test "reply seq increments for dedup" {
+    var seq: ReplySeq = .{};
+    try std.testing.expectEqual(@as(i32, 1), seq.next());
+    try std.testing.expectEqual(@as(i32, 2), seq.next());
+    try std.testing.expectEqual(@as(i32, 3), seq.next());
+}
+
 test "encode stream chunk" {
     const json = try encodeJson(std.testing.allocator, StreamChunk{
         .input_mode = "replace",
@@ -512,6 +545,12 @@ test "token fetch and C2C send against local mock" {
     try std.testing.expectEqualStrings("/v2/users/USEROPENID/messages", state.last_path[0..state.last_path_len]);
     try std.testing.expectEqualStrings("QQBot tok_live", state.last_auth[0..state.last_auth_len]);
     try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"content\":\"hello\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "tok_live") == null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_auth[0..state.last_auth_len], "tok_live") != null);
+    const redacted_auth = try token.redact(std.testing.allocator, state.last_auth[0..state.last_auth_len], &.{"tok_live"});
+    defer std.testing.allocator.free(redacted_auth);
+    try std.testing.expect(std.mem.indexOf(u8, redacted_auth, "tok_live") == null);
+    try std.testing.expect(std.mem.indexOf(u8, redacted_auth, token.redacted_label) != null);
 }
 
 test "group send and stream send paths" {
@@ -628,4 +667,150 @@ test "token endpoint business error" {
         .app_id = "app",
         .client_secret = "bad",
     }));
+}
+
+fn stopMock(state: *MockState, port: u16, thread: std.Thread) void {
+    state.stop.store(true, .release);
+    if (std.Io.net.IpAddress.parseIp4("127.0.0.1", port)) |addr| {
+        if (addr.connect(state.io, .{ .mode = .stream })) |stream| stream.close(state.io) else |_| {}
+    } else |_| {}
+    thread.join();
+}
+
+test "C2C reply path sends msg_id and msg_seq" {
+    const io = std.testing.io;
+    var state: MockState = .{ .io = io, .server = undefined };
+    const port = try startMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, mockServe, .{&state});
+    defer stopMock(&state, port, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var client: Client = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+    };
+
+    var seq: ReplySeq = .{};
+    var first = try client.replyC2c("USEROPENID", "ROBOT1.0_c2c", "pong", seq.next());
+    defer first.deinit();
+    try std.testing.expectEqualStrings("/v2/users/USEROPENID/messages", state.last_path[0..state.last_path_len]);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_id\":\"ROBOT1.0_c2c\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_seq\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"content\":\"pong\"") != null);
+
+    var second = try client.replyC2c("USEROPENID", "ROBOT1.0_c2c", "pong-2", seq.next());
+    defer second.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_seq\":2") != null);
+}
+
+test "group reply path sends msg_id and msg_seq" {
+    const io = std.testing.io;
+    var state: MockState = .{ .io = io, .server = undefined };
+    const port = try startMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, mockServe, .{&state});
+    defer stopMock(&state, port, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var client: Client = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+    };
+
+    var replied = try client.replyGroup("GROUPOPENID", "ROBOT1.0_grp", "ack", 1);
+    defer replied.deinit();
+    try std.testing.expectEqualStrings("/v2/groups/GROUPOPENID/messages", state.last_path[0..state.last_path_len]);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_id\":\"ROBOT1.0_grp\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"msg_seq\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"content\":\"ack\"") != null);
+}
+
+test "quoted C2C reply sends message_reference" {
+    const io = std.testing.io;
+    var state: MockState = .{ .io = io, .server = undefined };
+    const port = try startMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, mockServe, .{&state});
+    defer stopMock(&state, port, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var client: Client = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+    };
+
+    var sent = try client.sendC2c("USEROPENID", .{
+        .content = "quoted-reply",
+        .msg_id = "ROBOT1.0_c2c",
+        .msg_seq = 1,
+        .message_reference = .{ .message_id = "REFIDX_1==" },
+    });
+    defer sent.deinit();
+    try std.testing.expectEqualStrings("/v2/users/USEROPENID/messages", state.last_path[0..state.last_path_len]);
+    try std.testing.expect(std.mem.indexOf(u8, state.last_body[0..state.last_body_len], "\"message_id\":\"REFIDX_1==\"") != null);
+}
+
+test "reply helpers reject empty openid" {
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer http.deinit();
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .http = &http,
+        .api_base = "http://127.0.0.1:1",
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var client: Client = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = "http://127.0.0.1:1",
+    };
+    try std.testing.expectError(error.InvalidOpenId, client.replyC2c("", "m", "hi", 1));
+    try std.testing.expectError(error.InvalidOpenId, client.replyGroup("a/b", "m", "hi", 1));
 }
