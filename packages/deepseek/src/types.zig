@@ -1,0 +1,235 @@
+//! Chat Completions request and response types for the DeepSeek API.
+
+const std = @import("std");
+
+pub const default_base_url = "https://api.deepseek.com";
+pub const default_model = "deepseek-flash";
+pub const chat_completions_path = "/chat/completions";
+pub const api_key_env_name = "DEEPSEEK_API_KEY";
+
+pub const Role = enum {
+    system,
+    user,
+    assistant,
+    tool,
+};
+
+pub const Message = struct {
+    role: Role,
+    content: []const u8,
+    name: ?[]const u8 = null,
+};
+
+pub const Thinking = struct {
+    type: Type,
+
+    pub const Type = enum {
+        enabled,
+        disabled,
+    };
+};
+
+pub const ReasoningEffort = enum {
+    none,
+    low,
+    high,
+    max,
+};
+
+pub const StreamOptions = struct {
+    include_usage: bool = false,
+};
+
+pub const ChatRequest = struct {
+    model: []const u8 = default_model,
+    messages: []const Message,
+    stream: ?bool = null,
+    stream_options: ?StreamOptions = null,
+    thinking: ?Thinking = null,
+    reasoning_effort: ?ReasoningEffort = null,
+    max_tokens: ?u32 = null,
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    user_id: ?[]const u8 = null,
+};
+
+pub const Usage = struct {
+    prompt_tokens: u32 = 0,
+    completion_tokens: u32 = 0,
+    total_tokens: u32 = 0,
+    prompt_cache_hit_tokens: u32 = 0,
+    prompt_cache_miss_tokens: u32 = 0,
+};
+
+pub const ToolCallFunction = struct {
+    name: []const u8 = "",
+    arguments: []const u8 = "",
+};
+
+pub const ToolCall = struct {
+    id: []const u8 = "",
+    type: []const u8 = "function",
+    function: ToolCallFunction = .{},
+};
+
+pub const ChatMessage = struct {
+    role: []const u8 = "assistant",
+    content: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
+    tool_calls: []const ToolCall = &.{},
+};
+
+pub const Choice = struct {
+    index: u32 = 0,
+    finish_reason: ?[]const u8 = null,
+    message: ChatMessage = .{},
+};
+
+pub const ChatCompletion = struct {
+    id: []const u8 = "",
+    object: []const u8 = "chat.completion",
+    created: i64 = 0,
+    model: []const u8 = "",
+    choices: []const Choice = &.{},
+    usage: ?Usage = null,
+};
+
+pub const Delta = struct {
+    role: ?[]const u8 = null,
+    content: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
+    tool_calls: []const ToolCall = &.{},
+};
+
+pub const ChunkChoice = struct {
+    index: u32 = 0,
+    finish_reason: ?[]const u8 = null,
+    delta: Delta = .{},
+};
+
+pub const ChatCompletionChunk = struct {
+    id: []const u8 = "",
+    object: []const u8 = "chat.completion.chunk",
+    created: i64 = 0,
+    model: []const u8 = "",
+    choices: []const ChunkChoice = &.{},
+    usage: ?Usage = null,
+};
+
+pub const ApiErrorBody = struct {
+    message: []const u8 = "",
+    type: []const u8 = "",
+    code: ?[]const u8 = null,
+};
+
+pub const ApiErrorEnvelope = struct {
+    @"error": ApiErrorBody = .{},
+};
+
+pub const FailureKind = enum {
+    rate_limited,
+    server_error,
+    unauthorized,
+    insufficient_balance,
+    invalid_request,
+    http_error,
+};
+
+pub fn classifyStatus(status: std.http.Status) ?FailureKind {
+    const code = @backingInt(status);
+    return switch (code) {
+        429 => .rate_limited,
+        401 => .unauthorized,
+        402 => .insufficient_balance,
+        400, 422 => .invalid_request,
+        else => if (status.class() == .server_error)
+            .server_error
+        else if (status.class() == .success)
+            null
+        else
+            .http_error,
+    };
+}
+
+pub fn isRetryable(kind: FailureKind) bool {
+    return kind == .rate_limited or kind == .server_error;
+}
+
+test "classifies HTTP 429 and 5xx as retryable" {
+    try std.testing.expectEqual(FailureKind.rate_limited, classifyStatus(.too_many_requests).?);
+    try std.testing.expectEqual(FailureKind.server_error, classifyStatus(.internal_server_error).?);
+    try std.testing.expectEqual(FailureKind.server_error, classifyStatus(.bad_gateway).?);
+    try std.testing.expectEqual(FailureKind.server_error, classifyStatus(.service_unavailable).?);
+    try std.testing.expectEqual(FailureKind.server_error, classifyStatus(.gateway_timeout).?);
+    try std.testing.expect(isRetryable(.rate_limited));
+    try std.testing.expect(isRetryable(.server_error));
+    try std.testing.expect(!isRetryable(.unauthorized));
+    try std.testing.expect(!isRetryable(.invalid_request));
+    try std.testing.expect(classifyStatus(.ok) == null);
+}
+
+test "serializes a chat request without null optional fields" {
+    const request: ChatRequest = .{
+        .messages = &.{.{ .role = .user, .content = "Hello" }},
+        .stream = false,
+        .thinking = .{ .type = .disabled },
+    };
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, request, .{
+        .emit_null_optional_fields = false,
+    });
+    defer std.testing.allocator.free(json);
+
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"model\":\"deepseek-flash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"role\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"thinking\":{\"type\":\"disabled\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "max_tokens") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "DEEPSEEK_API_KEY") == null);
+}
+
+test "parses a chat completion while ignoring unknown fields" {
+    const body =
+        \\{
+        \\  "id": "cmpl-1",
+        \\  "object": "chat.completion",
+        \\  "created": 1,
+        \\  "model": "deepseek-flash",
+        \\  "choices": [{
+        \\    "index": 0,
+        \\    "finish_reason": "stop",
+        \\    "message":{"role":"assistant","content":"Hi","reasoning_content":null}
+        \\  }],
+        \\  "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        \\  "system_fingerprint": "fp"
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(ChatCompletion, std.testing.allocator, body, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("cmpl-1", parsed.value.id);
+    try std.testing.expectEqualStrings("Hi", parsed.value.choices[0].message.content.?);
+    try std.testing.expectEqual(@as(u32, 4), parsed.value.usage.?.total_tokens);
+}
+
+test "parses a streaming chunk and a DeepSeek error envelope" {
+    const chunk_json =
+        \\{"id":"cmpl-1","choices":[{"index":0,
+        \\ "delta":{"content":" world"},"finish_reason":null}]}
+    ;
+    var chunk = try std.json.parseFromSlice(ChatCompletionChunk, std.testing.allocator, chunk_json, .{
+        .ignore_unknown_fields = true,
+    });
+    defer chunk.deinit();
+    try std.testing.expectEqualStrings(" world", chunk.value.choices[0].delta.content.?);
+
+    const err_json =
+        \\{"error":{"message":"Rate limit reached",
+        \\ "type":"rate_limit_error","code":"rate_limit"}}
+    ;
+    var envelope = try std.json.parseFromSlice(ApiErrorEnvelope, std.testing.allocator, err_json, .{
+        .ignore_unknown_fields = true,
+    });
+    defer envelope.deinit();
+    try std.testing.expectEqualStrings("Rate limit reached", envelope.value.@"error".message);
+}
