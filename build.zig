@@ -46,6 +46,14 @@ pub fn build(b: *std.Build) void {
         .root_module = trpg_core.module("trpg_core"),
     });
     test_step.dependOn(&b.addRunArtifact(trpg_core_tests).step);
+    const trpg_history_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/trpg-core/history.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(trpg_history_tests).step);
     addRootTests(b, test_step, "apps/qq-bot", "src/main.zig", target, optimize);
     addRootTests(b, test_step, "internal/repo-check", "src/main.zig", target, optimize);
     _ = qq_api;

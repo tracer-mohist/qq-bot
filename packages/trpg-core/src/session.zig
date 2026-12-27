@@ -12,6 +12,7 @@ const effect = @import("effect.zig");
 const item = @import("item.zig");
 const character = @import("character.zig");
 const check = @import("check.zig");
+const history = @import("history");
 
 pub const max_characters: u8 = 8;
 pub const max_actions: u8 = 8;
@@ -112,9 +113,15 @@ pub const Command = union(enum) {
     use_item: ItemCommand,
     apply_effect: EffectCommand,
     set_task: Task,
+    propose_tool_state: ToolProposal,
     finish_resolution,
     finish_narration,
     end_game,
+};
+
+pub const ToolProposal = struct {
+    name: []const u8,
+    payload: []const u8,
 };
 
 pub const TimerFired = struct {
@@ -172,6 +179,7 @@ pub const EventBody = union(enum) {
     item_used: ItemUsed,
     effect_applied: EffectApplied,
     task_updated: Task,
+    tool_state_committed: ToolProposal,
     round_committed: RoundCommitted,
     game_ended,
 };
@@ -249,7 +257,9 @@ pub const Error = error{
     NotDying,
     AlreadyDead,
     RoundOpen,
-} || character.Error || effect.ApplyError || item.Error || dice.EvalError || std.mem.Allocator.Error;
+    InvalidToolProposal,
+    GamePaused,
+} || character.Error || effect.ApplyError || item.Error || dice.EvalError || history.Error || std.mem.Allocator.Error;
 
 pub const Game = struct {
     allocator: std.mem.Allocator,
@@ -267,6 +277,10 @@ pub const Game = struct {
     crises: [max_crises]Crisis = undefined,
     crisis_len: u8 = 0,
     collection_closed: bool = false,
+    last_tool_name: []const u8 = "",
+    last_tool_payload: []const u8 = "",
+    history: history.Tree = undefined,
+    paused: bool = false,
     turn_timer_id: u32 = 1,
     turn_timer_generation: u32 = 0,
     owned: std.ArrayList([]u8) = .empty,
@@ -276,10 +290,12 @@ pub const Game = struct {
             .allocator = allocator,
             .catalog = catalog,
             .rng = rng_mod.Rng.init(seed),
+            .history = history.Tree.init(allocator),
         };
     }
 
     pub fn deinit(self: *Game) void {
+        self.history.deinit();
         for (self.owned.items) |text| self.allocator.free(text);
         self.owned.deinit(self.allocator);
     }
@@ -304,6 +320,8 @@ pub const Game = struct {
         errdefer events.deinit(self.allocator);
         var effects: std.ArrayList(Effect) = .empty;
         errdefer effects.deinit(self.allocator);
+
+        if (self.paused) return error.GamePaused;
 
         switch (command) {
             .begin_character_creation => {
@@ -398,6 +416,11 @@ pub const Game = struct {
                 if (self.phase == .lobby or self.phase == .ending) return error.WrongPhase;
                 try events.append(self.allocator, stamp(clock, .{ .task_updated = task }));
             },
+            .propose_tool_state => |proposal| {
+                if (self.phase == .lobby or self.phase == .ending) return error.WrongPhase;
+                if (proposal.name.len == 0 or proposal.payload.len == 0) return error.InvalidToolProposal;
+                try events.append(self.allocator, stamp(clock, .{ .tool_state_committed = proposal }));
+            },
             .finish_resolution => {
                 try self.expectPhase(.resolution);
                 try self.decideFinishResolution(&events, clock);
@@ -453,8 +476,15 @@ pub const Game = struct {
                 try effect.apply(&actor.effects, self.catalog.effects, applied.effect_id);
             },
             .task_updated => |task| try self.storeTask(task),
-            .round_committed => |committed| try self.applyRound(committed),
-            .game_ended => self.phase = .ending,
+            .tool_state_committed => |proposal| try self.storeToolProposal(proposal),
+            .round_committed => |committed| {
+                try self.applyRound(committed);
+                try self.recordCheckpoint("round committed");
+            },
+            .game_ended => {
+                self.phase = .ending;
+                try self.recordCheckpoint("ending");
+            },
         }
     }
 
@@ -710,6 +740,11 @@ pub const Game = struct {
         }
     }
 
+    fn storeToolProposal(self: *Game, proposal: ToolProposal) Error!void {
+        self.last_tool_name = try self.own(proposal.name);
+        self.last_tool_payload = try self.own(proposal.payload);
+    }
+
     fn storeTask(self: *Game, task: Task) Error!void {
         var i: u8 = 0;
         while (i < self.task_len) : (i += 1) {
@@ -778,6 +813,18 @@ pub const Game = struct {
         self.round = committed.round;
         self.elapsed_rounds += 1;
         self.phase = .narration;
+    }
+
+    fn recordCheckpoint(self: *Game, text: []const u8) Error!void {
+        _ = try self.history.append(self.history.head_id, &.{
+            .{ .visibility = .public, .text = text },
+        }, true);
+    }
+
+    pub fn forkFromCheckpoint(self: *Game, checkpoint_id: u32, confirmed: bool) Error!history.Tree {
+        const child = try self.history.forkFromCheckpoint(checkpoint_id, confirmed);
+        self.paused = true;
+        return child;
     }
 
     fn findActor(self: *Game, id: []const u8) Error!*character.Instance {
@@ -1093,4 +1140,49 @@ test "decide does not mutate state and replay does not reroll" {
     try replayed.replay(check_decision.events);
     try std.testing.expectEqual(recorded.kept, check_decision.events[0].body.check_resolved.result.kept);
     _ = other_rng.d100();
+}
+
+test "tool state proposals commit only through decide and apply" {
+    const allocator = std.testing.allocator;
+    var game = Game.init(allocator, sampleCatalog(), 9);
+    defer game.deinit();
+    freeResult(allocator, try commit(&game, .begin_character_creation));
+
+    var preview_rng = game.rng;
+    const decision = try game.decide(.{ .propose_tool_state = .{
+        .name = "inventory",
+        .payload = "grant:lantern",
+    } }, test_clock, &preview_rng);
+    defer freeResult(allocator, decision);
+    try std.testing.expectEqualStrings("", game.last_tool_name);
+    try std.testing.expect(decision.events[0].body == .tool_state_committed);
+
+    try game.applyEvents(decision.events);
+    try std.testing.expectEqualStrings("inventory", game.last_tool_name);
+    try std.testing.expectEqualStrings("grant:lantern", game.last_tool_payload);
+    try std.testing.expectError(error.InvalidToolProposal, game.decide(.{ .propose_tool_state = .{
+        .name = "",
+        .payload = "x",
+    } }, test_clock, &preview_rng));
+}
+
+test "round commit records a history checkpoint" {
+    const allocator = std.testing.allocator;
+    var game = Game.init(allocator, sampleCatalog(), 11);
+    defer game.deinit();
+    try commitAll(&game, &.{
+        .begin_character_creation,
+        .{ .add_character = "ada" },
+        .begin_prologue,
+        .begin_action_collection,
+        .begin_resolution,
+        .finish_resolution,
+    });
+    try std.testing.expect(game.history.nodeCount() >= 1);
+    const node = try game.history.get(game.history.head_id.?);
+    try std.testing.expect(node.checkpoint);
+    var child = try game.forkFromCheckpoint(node.id, true);
+    defer child.deinit();
+    try std.testing.expect(game.paused);
+    try std.testing.expect(game.history.paused);
 }

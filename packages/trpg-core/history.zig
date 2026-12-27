@@ -1,10 +1,13 @@
-//! Append-only interaction history.
+//! Append-only session interaction tree.
 //!
 //! Each node stores only `parent_id` plus the delta entries added at that
 //! step. The full message list is never copied onto a node. Viewing a path
-//! is read-only. Forking is allowed only from a checkpoint.
+//! is read-only. Forking is allowed only from a checkpoint and pauses the
+//! original tree. Branch merging is forbidden.
 
 const std = @import("std");
+
+pub const max_children: u8 = 7;
 
 pub const Visibility = enum {
     public,
@@ -33,6 +36,8 @@ pub const Error = error{
     MergeForbidden,
     ConfirmationRequired,
     HostRequired,
+    Paused,
+    TooManyChildren,
 } || std.mem.Allocator.Error;
 
 pub const Tree = struct {
@@ -71,25 +76,19 @@ pub const Tree = struct {
         delta: []const Entry,
         checkpoint: bool,
     ) Error!u32 {
+        if (self.paused) return error.Paused;
         if (delta.len == 0 and !checkpoint) return error.EmptyDelta;
         if (parent_id) |parent| {
             if (parent >= self.nodes.items.len) return error.UnknownNode;
         }
+        if (self.childCount(parent_id) >= max_children) return error.TooManyChildren;
         for (delta) |entry| {
             if (entry.visibility == .player and entry.player_id.len == 0) return error.InvalidVisibility;
             if (entry.text.len == 0) return error.EmptyDelta;
         }
 
-        const stored = try self.allocator.alloc(Entry, delta.len);
+        const stored = try self.copyEntries(delta);
         errdefer self.allocator.free(stored);
-        for (delta, 0..) |entry, index| {
-            stored[index] = .{
-                .visibility = entry.visibility,
-                .player_id = if (entry.player_id.len == 0) "" else try self.own(entry.player_id),
-                .text = try self.own(entry.text),
-            };
-        }
-        try self.owned_entries.append(self.allocator, stored);
 
         const id: u32 = @intCast(self.nodes.items.len);
         try self.nodes.append(self.allocator, .{
@@ -100,11 +99,6 @@ pub const Tree = struct {
         });
         self.head_id = id;
         return id;
-    }
-
-    pub fn markCheckpoint(self: *Tree, id: u32) Error!void {
-        if (id >= self.nodes.items.len) return error.UnknownNode;
-        self.nodes.items[id].checkpoint = true;
     }
 
     /// Reconstruct the active path by walking parent_id. Caller owns the slice.
@@ -143,18 +137,63 @@ pub const Tree = struct {
         return self.viewPath(allocator, head);
     }
 
-    /// Start a new branch from a checkpoint. Existing nodes stay immutable.
-    pub fn forkFromCheckpoint(self: *Tree, checkpoint_id: u32, confirmed: bool) Error!u32 {
+    /// Fork an independent tree from a checkpoint and pause this original.
+    pub fn forkFromCheckpoint(self: *Tree, checkpoint_id: u32, confirmed: bool) Error!Tree {
         if (!confirmed) return error.ConfirmationRequired;
         const node = try self.get(checkpoint_id);
         if (!node.checkpoint) return error.NotCheckpoint;
-        self.head_id = checkpoint_id;
-        self.paused = false;
-        return checkpoint_id;
+
+        var child = Tree.init(self.allocator);
+        errdefer child.deinit();
+
+        var chain: std.ArrayList(u32) = .empty;
+        defer chain.deinit(self.allocator);
+        var current: ?u32 = checkpoint_id;
+        while (current) |id| {
+            try chain.append(self.allocator, id);
+            current = self.nodes.items[id].parent_id;
+        }
+
+        var parent: ?u32 = null;
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            const source = self.nodes.items[chain.items[i]];
+            parent = try child.append(parent, source.entries, source.checkpoint);
+        }
+
+        self.paused = true;
+        return child;
     }
 
     pub fn merge(_: *Tree, _: u32, _: u32) Error!void {
         return error.MergeForbidden;
+    }
+
+    fn childCount(self: Tree, parent_id: ?u32) u8 {
+        var count: u8 = 0;
+        for (self.nodes.items) |node| {
+            const same = if (parent_id) |parent|
+                node.parent_id != null and node.parent_id.? == parent
+            else
+                node.parent_id == null;
+            if (same) count += 1;
+        }
+        return count;
+    }
+
+    fn copyEntries(self: *Tree, delta: []const Entry) Error![]Entry {
+        const stored = try self.allocator.alloc(Entry, delta.len);
+        errdefer self.allocator.free(stored);
+        for (delta, 0..) |entry, index| {
+            stored[index] = .{
+                .visibility = entry.visibility,
+                .player_id = if (entry.player_id.len == 0) "" else try self.own(entry.player_id),
+                .text = try self.own(entry.text),
+            };
+        }
+        try self.owned_entries.append(self.allocator, stored);
+        return stored;
     }
 
     fn own(self: *Tree, text: []const u8) Error![]u8 {
@@ -196,7 +235,7 @@ test "nodes store only parent and delta entries" {
     try std.testing.expectEqualStrings("search the desk", path[1].text);
 }
 
-test "fork requires a checkpoint and confirmation" {
+test "fork copies checkpoint ancestry and pauses the original" {
     const allocator = std.testing.allocator;
     var tree = Tree.init(allocator);
     defer tree.deinit();
@@ -210,10 +249,39 @@ test "fork requires a checkpoint and confirmation" {
 
     try std.testing.expectError(error.ConfirmationRequired, tree.forkFromCheckpoint(root, false));
     try std.testing.expectError(error.NotCheckpoint, tree.forkFromCheckpoint(later, true));
-    try std.testing.expectEqual(root, try tree.forkFromCheckpoint(root, true));
+
+    var child = try tree.forkFromCheckpoint(root, true);
+    defer child.deinit();
+    try std.testing.expect(tree.paused);
+    try std.testing.expect(!child.paused);
+    try std.testing.expectEqual(@as(usize, 1), child.nodeCount());
+    try std.testing.expectError(error.Paused, tree.append(later, &.{
+        .{ .visibility = .public, .text = "blocked" },
+    }, false));
+    _ = try child.append(child.head_id, &.{
+        .{ .visibility = .public, .text = "forked" },
+    }, false);
     try std.testing.expectError(error.MergeForbidden, tree.merge(root, later));
     try authorizeFork(true, true, true);
     try std.testing.expectError(error.HostRequired, authorizeFork(true, false, true));
+}
+
+test "a parent rejects an eighth child" {
+    const allocator = std.testing.allocator;
+    var tree = Tree.init(allocator);
+    defer tree.deinit();
+    const root = try tree.append(null, &.{
+        .{ .visibility = .public, .text = "root" },
+    }, true);
+    var i: u8 = 0;
+    while (i < max_children) : (i += 1) {
+        _ = try tree.append(root, &.{
+            .{ .visibility = .public, .text = "child" },
+        }, false);
+    }
+    try std.testing.expectError(error.TooManyChildren, tree.append(root, &.{
+        .{ .visibility = .public, .text = "overflow" },
+    }, false));
 }
 
 test "player visibility requires a player id" {

@@ -21,8 +21,12 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{
         .root_module = mod,
     });
+    const history_tests = b.addTest(.{
+        .root_module = history_mod,
+    });
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(history_tests).step);
 
     const fmt_paths: []const std.Build.LazyPath = &.{
         b.path("build.zig"),
@@ -40,4 +44,5 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Run fmt-check and unit tests");
     check_step.dependOn(&fmt_check.step);
     check_step.dependOn(&b.addRunArtifact(tests).step);
+    check_step.dependOn(&b.addRunArtifact(history_tests).step);
 }
