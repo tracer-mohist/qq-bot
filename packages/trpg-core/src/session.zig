@@ -126,6 +126,7 @@ pub const Command = union(enum) {
     apply_effect: EffectCommand,
     set_task: Task,
     propose_tool_state: ToolProposal,
+    roll_dice: []const u8,
     finish_resolution,
     finish_narration,
     end_game,
@@ -192,6 +193,7 @@ pub const EventBody = union(enum) {
     effect_applied: EffectApplied,
     task_updated: Task,
     tool_state_committed: ToolProposal,
+    dice_rolled: DiceRolled,
     round_committed: RoundCommitted,
     game_ended,
 };
@@ -239,6 +241,13 @@ pub const ResolvedGrowth = struct {
     skill: []const u8,
     result: check.GrowthResult,
     new_value: u8,
+};
+
+/// Recorded arbitrary dice roll. Replay applies this payload and never rerolls.
+pub const DiceRolled = struct {
+    expr: []const u8,
+    result: dice.Roll,
+    rng_after: rng_mod.State,
 };
 
 pub const HarmEvent = struct {
@@ -291,6 +300,8 @@ pub const Game = struct {
     collection_closed: bool = false,
     last_tool_name: []const u8 = "",
     last_tool_payload: []const u8 = "",
+    last_roll_expr: []const u8 = "",
+    last_roll: ?dice.Roll = null,
     history: history.Tree = undefined,
     paused: bool = false,
     is_group: bool = false,
@@ -444,6 +455,12 @@ pub const Game = struct {
                 if (proposal.name.len == 0 or proposal.payload.len == 0) return error.InvalidToolProposal;
                 try events.append(self.allocator, stamp(clock, .{ .tool_state_committed = proposal }));
             },
+            .roll_dice => |expr| {
+                if (self.phase == .lobby or self.phase == .ending) return error.WrongPhase;
+                try events.append(self.allocator, stamp(clock, .{
+                    .dice_rolled = try self.decideRoll(expr, rng),
+                }));
+            },
             .finish_resolution => {
                 try self.expectPhase(.resolution);
                 try self.decideFinishResolution(&events, clock);
@@ -500,6 +517,7 @@ pub const Game = struct {
             },
             .task_updated => |task| try self.storeTask(task),
             .tool_state_committed => |proposal| try self.storeToolProposal(proposal),
+            .dice_rolled => |rolled| try self.storeDiceRoll(rolled),
             .round_committed => |committed| {
                 try self.applyRound(committed);
                 try self.recordCheckpoint("round committed");
@@ -768,6 +786,23 @@ pub const Game = struct {
         self.last_tool_payload = try self.own(proposal.payload);
     }
 
+    fn decideRoll(self: *const Game, expr: []const u8, rng: *rng_mod.Rng) Error!DiceRolled {
+        _ = self;
+        const parsed = try dice.parse(expr);
+        const result = try dice.evaluate(rng, parsed);
+        return .{
+            .expr = expr,
+            .result = result,
+            .rng_after = rng.save(),
+        };
+    }
+
+    fn storeDiceRoll(self: *Game, rolled: DiceRolled) Error!void {
+        self.last_roll_expr = try self.own(rolled.expr);
+        self.last_roll = rolled.result;
+        self.restoreRng(rolled.rng_after);
+    }
+
     fn storeTask(self: *Game, task: Task) Error!void {
         var i: u8 = 0;
         while (i < self.task_len) : (i += 1) {
@@ -912,6 +947,8 @@ const SavedGame = struct {
     collection_closed: bool,
     last_tool_name: []const u8,
     last_tool_payload: []const u8,
+    last_roll_expr: []const u8,
+    last_roll: ?dice.Roll,
     turn_timer_id: u32,
     turn_timer_generation: u32,
     owned: std.ArrayList([]u8),
@@ -934,6 +971,8 @@ const SavedGame = struct {
             .collection_closed = game.collection_closed,
             .last_tool_name = "",
             .last_tool_payload = "",
+            .last_roll_expr = "",
+            .last_roll = game.last_roll,
             .turn_timer_id = game.turn_timer_id,
             .turn_timer_generation = game.turn_timer_generation,
             .owned = .empty,
@@ -963,6 +1002,7 @@ const SavedGame = struct {
         }
         if (game.last_tool_name.len > 0) saved.last_tool_name = try saved.own(game.allocator, game.last_tool_name);
         if (game.last_tool_payload.len > 0) saved.last_tool_payload = try saved.own(game.allocator, game.last_tool_payload);
+        if (game.last_roll_expr.len > 0) saved.last_roll_expr = try saved.own(game.allocator, game.last_roll_expr);
         return saved;
     }
 
@@ -1005,6 +1045,8 @@ const SavedGame = struct {
         }
         if (self.last_tool_name.len > 0) game.last_tool_name = try game.own(self.last_tool_name);
         if (self.last_tool_payload.len > 0) game.last_tool_payload = try game.own(self.last_tool_payload);
+        if (self.last_roll_expr.len > 0) game.last_roll_expr = try game.own(self.last_roll_expr);
+        game.last_roll = self.last_roll;
         return game;
     }
 
@@ -1314,6 +1356,76 @@ test "decide does not mutate state and replay does not reroll" {
     try std.testing.expectEqual(game.phase, replayed.phase);
     try std.testing.expectEqual(rng_before.s, replayed.rngState().s);
     try std.testing.expect(!std.mem.eql(u64, &game.rngState().s, &replayed.rngState().s));
+}
+
+test "roll_dice records the expression and result through decide and apply" {
+    const allocator = std.testing.allocator;
+    var game = Game.init(allocator, sampleCatalog(), 17);
+    defer game.deinit();
+    freeResult(allocator, try commit(&game, .begin_character_creation));
+
+    const before_rng = game.rngState();
+    var preview_rng = game.rng;
+    const decision = try game.decide(.{ .roll_dice = "1d20" }, test_clock, &preview_rng);
+    defer freeResult(allocator, decision);
+    try std.testing.expectEqualStrings("", game.last_roll_expr);
+    try std.testing.expect(game.last_roll == null);
+    try std.testing.expectEqual(before_rng.s, game.rngState().s);
+    try std.testing.expect(decision.events[0].body == .dice_rolled);
+    try std.testing.expectEqualStrings("1d20", decision.events[0].body.dice_rolled.expr);
+    const recorded = decision.events[0].body.dice_rolled.result;
+    try std.testing.expect(recorded.total >= 1 and recorded.total <= 20);
+    try std.testing.expectEqual(@as(u8, 1), recorded.group_count);
+    try std.testing.expectEqual(recorded.groups[0].faces[0].value, @as(u16, @intCast(recorded.total)));
+
+    try game.applyEvents(decision.events);
+    game.rng = preview_rng;
+    try std.testing.expectEqualStrings("1d20", game.last_roll_expr);
+    try std.testing.expectEqual(recorded.total, game.last_roll.?.total);
+    try std.testing.expectEqual(preview_rng.save().s, game.rngState().s);
+}
+
+test "roll_dice rejects trailing garbage and changes nothing" {
+    const allocator = std.testing.allocator;
+    var game = Game.init(allocator, sampleCatalog(), 19);
+    defer game.deinit();
+    freeResult(allocator, try commit(&game, .begin_character_creation));
+
+    const before_rng = game.rngState();
+    const before_phase = game.phase;
+    try std.testing.expectError(error.TrailingInput, game.decide(.{ .roll_dice = "1d20xyz" }, test_clock, &game.rng));
+    try std.testing.expectEqual(before_phase, game.phase);
+    try std.testing.expectEqualStrings("", game.last_roll_expr);
+    try std.testing.expect(game.last_roll == null);
+    try std.testing.expectEqual(before_rng.s, game.rngState().s);
+}
+
+test "roll_dice replay applies the recorded event without rerolling" {
+    const allocator = std.testing.allocator;
+    var game = Game.init(allocator, sampleCatalog(), 23);
+    defer game.deinit();
+    freeResult(allocator, try commit(&game, .begin_character_creation));
+
+    const rolled = try commit(&game, .{ .roll_dice = "2d6+3" });
+    defer freeResult(allocator, rolled);
+    try std.testing.expect(rolled.events[0].body == .dice_rolled);
+    const committed_total = rolled.events[0].body.dice_rolled.result.total;
+    const committed_rng = game.rngState();
+
+    var replayed = Game.init(allocator, sampleCatalog(), 23);
+    defer replayed.deinit();
+    freeResult(allocator, try commit(&replayed, .begin_character_creation));
+    const rng_before_replay = replayed.rngState();
+    try std.testing.expect(!std.mem.eql(u64, &committed_rng.s, &rng_before_replay.s));
+
+    try replayed.replay(rolled.events);
+    try std.testing.expectEqualStrings("2d6+3", replayed.last_roll_expr);
+    try std.testing.expectEqual(committed_total, replayed.last_roll.?.total);
+    try std.testing.expectEqual(committed_rng.s, replayed.rngState().s);
+    try std.testing.expectEqual(
+        rolled.events[0].body.dice_rolled.result.groups[0].faces[0].value,
+        replayed.last_roll.?.groups[0].faces[0].value,
+    );
 }
 
 test "tool state proposals commit only through decide and apply" {
