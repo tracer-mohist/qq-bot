@@ -5,13 +5,15 @@
 //!
 //! `packages/trpg-core` and `packages/narrative-engine` are not on this branch.
 //! Schema types in `schema.zig` are local stand-ins until those packages land.
-//! This package does not own the history tree, dice rolls, or session store.
+//! This package does not own the history tree, dice rolls, session store,
+//! `tool_tree`, or deliberation.
 
 const std = @import("std");
 const schema = @import("schema.zig");
 const catalog = @import("catalog.zig");
 const validate_mod = @import("validate.zig");
 const lore = @import("lore.zig");
+const lookup_mod = @import("lookup.zig");
 const dice = @import("dice.zig");
 
 pub const PlayMode = schema.PlayMode;
@@ -26,6 +28,11 @@ pub const Ending = schema.Ending;
 pub const LoreEntry = schema.LoreEntry;
 pub const LoreHit = lore.Hit;
 pub const SearchOptions = lore.Options;
+pub const Reader = lookup_mod.Reader;
+pub const WorldView = lookup_mod.WorldView;
+pub const LocationView = lookup_mod.LocationView;
+pub const NpcView = lookup_mod.NpcView;
+pub const LoreView = lookup_mod.LoreView;
 pub const DiceExpr = dice.Expr;
 pub const ScenarioId = catalog.ScenarioId;
 pub const RulebookId = catalog.RulebookId;
@@ -41,6 +48,10 @@ pub const rulebook = catalog.rulebook;
 pub const rulebookByName = catalog.rulebookByName;
 pub const parseDice = dice.parse;
 pub const formatDice = dice.format;
+pub const lookupWorld = lookup_mod.world;
+pub const lookupLocation = lookup_mod.location;
+pub const lookupNpc = lookup_mod.npc;
+pub const lookupLore = lookup_mod.lore;
 
 pub fn validatePack() ValidateError!void {
     return catalog.validatePack();
@@ -73,6 +84,7 @@ test {
     _ = catalog;
     _ = validate_mod;
     _ = lore;
+    _ = lookup_mod;
     _ = dice;
 }
 
@@ -106,6 +118,13 @@ test "rulebooks declare six attributes and core resources" {
 
     const party = rulebook(.qq_d100_party);
     try std.testing.expectEqual(@as(usize, 6), party.attributes.len);
+}
+
+test "tool-tree lookups return world location npc and lore views" {
+    try std.testing.expectEqualStrings("river-lanterns", lookupWorld().id);
+    try std.testing.expect(lookupLocation("lantern-watch", "gate", .public) != null);
+    try std.testing.expect(lookupNpc("lantern-keeper", .player).?.hidden_notes == null);
+    try std.testing.expect(lookupLore("lantern-festival", .public) != null);
 }
 
 test "lore search finds public entries and hides secret notes" {

@@ -24,6 +24,13 @@
             .visibility = .public,
         },
         .{
+            .id = "ferry-ticket-stub",
+            .title = "船票背面",
+            .body = "你的船票背面写着货舱二字。这是持票人自己能看见的记号。",
+            .tags = .{ "船票", "货舱" },
+            .visibility = .player,
+        },
+        .{
             .id = "missing-passenger",
             .title = "失踪乘客",
             .body = "沈青失踪的记录只写在船吏私账里。她在开船前把一枚铜钥匙交给了货舱。",
