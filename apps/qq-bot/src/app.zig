@@ -13,7 +13,6 @@ const session_mod = @import("session.zig");
 const live = @import("live.zig");
 const trpg = @import("trpg/engine.zig");
 const aggregate = @import("trpg/aggregate.zig");
-const qq_api = @import("qq_api");
 const dedup_mod = @import("runtime/dedup.zig");
 const outbox_mod = @import("runtime/outbox.zig");
 const persist = @import("runtime/persist.zig");
@@ -78,7 +77,7 @@ pub const App = struct {
     content: live.ContentAdapter = .{},
     model_adapter: ?live.ModelAdapter = null,
     trpg_mock: trpg.Mock = .{},
-    qq_session: ?*qq_api.Session = null,
+    qq_session: ?*live.Session = null,
     qq_adapter: live.QqAdapter = undefined,
     mock_qq: MockQq = undefined,
     mock_model: router.MockModel = .{},
@@ -93,7 +92,7 @@ pub const App = struct {
     pending: std.StringHashMap(router.PendingNav),
     event_log: log_mod.Log,
     intents: std.ArrayList([]u8) = .empty,
-    gateway: ?*qq_api.Gateway = null,
+    gateway: ?*live.Gateway = null,
     committed_seq: ?i64 = null,
     gateway_session: []u8 = &.{},
     chat_commits: u32 = 0,
@@ -110,7 +109,7 @@ pub const App = struct {
         runtime: config.Runtime,
         secrets: config.Secrets,
     ) !App {
-        const qq_session = try qq_api.Session.create(allocator, io, .{
+        const qq_session = try live.Session.create(allocator, io, .{
             .app_id = secrets.app_id,
             .client_secret = secrets.app_secret,
         }, runtime.qq_api_base);
@@ -231,7 +230,7 @@ pub const App = struct {
     }
 
     fn runWebsocket(self: *App) !void {
-        var gateway = qq_api.Gateway{
+        var gateway = live.Gateway{
             .allocator = self.allocator,
             .io = self.io,
             .http = &self.qq_session.?.http,
@@ -255,7 +254,7 @@ pub const App = struct {
     }
 
     fn runWebhook(self: *App) !void {
-        var server = try qq_api.webhook.Server.listen(self.allocator, self.io, .{
+        var server = try live.webhook.Server.listen(self.allocator, self.io, .{
             .secret = self.secrets.app_secret,
             .app_id = self.secrets.app_id,
             .handler = onWebhookEvent,
@@ -265,7 +264,7 @@ pub const App = struct {
         server.serve();
     }
 
-    fn onGatewayEvent(ctx: ?*anyopaque, parsed: *qq_api.ParsedEvent) void {
+    fn onGatewayEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         const message = live.inboundFromEvent(parsed) orelse return;
         self.handleAndReply(message) catch {
@@ -273,7 +272,7 @@ pub const App = struct {
         };
     }
 
-    fn onWebhookEvent(ctx: ?*anyopaque, parsed: *qq_api.ParsedEvent) bool {
+    fn onWebhookEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) bool {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         const message = live.inboundFromEvent(parsed) orelse return true;
         self.handleAndReply(message) catch {
