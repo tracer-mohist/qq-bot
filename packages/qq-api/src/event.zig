@@ -108,6 +108,8 @@ pub const C2cMessage = struct {
     content: []const u8 = "",
     timestamp: ?[]const u8 = null,
     message_type: i32 = 0,
+    /// Optional inbound sequence. Live payloads may omit this field.
+    msg_seq: ?i32 = null,
     message_scene: ?MessageScene = null,
     attachments: []const Attachment = &.{},
     ark_data: ?ArkData = null,
@@ -122,6 +124,8 @@ pub const GroupMessage = struct {
     group_openid: []const u8,
     timestamp: ?[]const u8 = null,
     message_type: i32 = 0,
+    /// Optional inbound sequence. Live payloads may omit this field.
+    msg_seq: ?i32 = null,
     message_scene: ?MessageScene = null,
     attachments: []const Attachment = &.{},
     mentions: []const Mention = &.{},
@@ -197,11 +201,26 @@ pub const Conversation = struct {
     id: []const u8,
 };
 
+/// Shared decode shape for Gateway Dispatch and verified Webhook Dispatch.
+/// Durable dedupe stays in the application.
+pub const Ingress = struct {
+    event_id: ?[]const u8,
+    s: ?i64,
+    t: []const u8,
+    chat_kind: ?ConversationKind,
+    route_openid: ?[]const u8,
+    speaker_openid: ?[]const u8,
+    msg_id: ?[]const u8,
+    msg_idx: ?[]const u8,
+    msg_seq: ?i32,
+};
+
 pub const ParsedEvent = struct {
     arena: *std.heap.ArenaAllocator,
     event: Event,
     event_id: ?[]const u8,
     sequence: ?i64,
+    type_name: []const u8,
 
     pub fn deinit(self: *ParsedEvent) void {
         const allocator = self.arena.child_allocator;
@@ -226,6 +245,14 @@ pub const ParsedEvent = struct {
         };
     }
 
+    pub fn inboundMsgSeq(self: *const ParsedEvent) ?i32 {
+        return switch (self.event) {
+            .c2c_message_create => |msg| msg.msg_seq,
+            .group_at_message_create, .group_message_create => |msg| msg.msg_seq,
+            else => null,
+        };
+    }
+
     pub fn conversation(self: *const ParsedEvent) ?Conversation {
         return switch (self.event) {
             .c2c_message_create => |msg| if (msg.author.user_openid) |id| .{ .kind = .c2c, .id = id } else null,
@@ -233,6 +260,36 @@ pub const ParsedEvent = struct {
             .friend_add, .friend_del, .c2c_msg_reject, .c2c_msg_receive => |ev| if (ev.openid) |id| .{ .kind = .c2c, .id = id } else null,
             .group_add_robot, .group_del_robot => |ev| if (ev.group_openid) |id| .{ .kind = .group, .id = id } else null,
             .unknown => null,
+        };
+    }
+
+    pub fn routeOpenId(self: *const ParsedEvent) ?[]const u8 {
+        const conv = self.conversation() orelse return null;
+        return conv.id;
+    }
+
+    pub fn speakerOpenId(self: *const ParsedEvent) ?[]const u8 {
+        return switch (self.event) {
+            .c2c_message_create => |msg| msg.author.user_openid,
+            .group_at_message_create, .group_message_create => |msg| msg.author.member_openid,
+            .friend_add, .friend_del, .c2c_msg_reject, .c2c_msg_receive => |ev| ev.openid,
+            .group_add_robot, .group_del_robot => |ev| ev.op_member_openid,
+            .unknown => null,
+        };
+    }
+
+    pub fn ingress(self: *const ParsedEvent) Ingress {
+        const conv = self.conversation();
+        return .{
+            .event_id = self.event_id,
+            .s = self.sequence,
+            .t = self.type_name,
+            .chat_kind = if (conv) |c| c.kind else null,
+            .route_openid = if (conv) |c| c.id else null,
+            .speaker_openid = self.speakerOpenId(),
+            .msg_id = self.msgId(),
+            .msg_idx = self.msgIdx(),
+            .msg_seq = self.inboundMsgSeq(),
         };
     }
 };
@@ -294,11 +351,13 @@ pub fn parseEvent(allocator: std.mem.Allocator, bytes: []const u8) !ParsedEvent 
     errdefer parsed.deinit();
     if (parsed.payload.op != @backingInt(Opcode.dispatch)) return error.NotDispatch;
     const event = try parseDispatch(allocator, parsed.payload, parsed.arena.allocator());
+    const type_name = parsed.payload.t orelse return error.MissingEventType;
     return .{
         .arena = parsed.arena,
         .event = event,
         .event_id = parsed.payload.id,
         .sequence = parsed.payload.s,
+        .type_name = type_name,
     };
 }
 
@@ -328,6 +387,12 @@ test "parse C2C text event" {
     try std.testing.expectEqualStrings("ROBOT1.0_abc", parsed.msgId().?);
     try std.testing.expectEqualStrings("REFIDX_1==", parsed.msgIdx().?);
     try std.testing.expectEqualStrings("USER", parsed.conversation().?.id);
+    const inbound = parsed.ingress();
+    try std.testing.expectEqualStrings("C2C_MESSAGE_CREATE", inbound.t);
+    try std.testing.expect(inbound.chat_kind.? == .c2c);
+    try std.testing.expectEqualStrings("USER", inbound.route_openid.?);
+    try std.testing.expectEqualStrings("USER", inbound.speaker_openid.?);
+    try std.testing.expect(inbound.msg_seq == null);
 }
 
 test "parse group at message" {
@@ -341,6 +406,21 @@ test "parse group at message" {
     try std.testing.expectEqualStrings("/weather", msg.content);
     try std.testing.expectEqualStrings("MEM", msg.author.member_openid.?);
     try std.testing.expectEqual(@as(usize, 1), msg.mentions.len);
+    const inbound = parsed.ingress();
+    try std.testing.expect(inbound.chat_kind.? == .group);
+    try std.testing.expectEqualStrings("GROUP", inbound.route_openid.?);
+    try std.testing.expectEqualStrings("MEM", inbound.speaker_openid.?);
+    try std.testing.expect(!std.mem.eql(u8, inbound.route_openid.?, inbound.speaker_openid.?));
+}
+
+test "optional inbound msg_seq is recorded when present" {
+    const bytes =
+        \\{"id":"evt-seq","op":0,"s":9,"t":"C2C_MESSAGE_CREATE","d":{"id":"m-seq","content":"hi","msg_seq":4,"author":{"user_openid":"U1"}}}
+    ;
+    var parsed = try parseEvent(std.testing.allocator, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?i32, 4), parsed.inboundMsgSeq());
+    try std.testing.expectEqual(@as(?i32, 4), parsed.ingress().msg_seq);
 }
 
 test "parse group full message and unknown event" {
@@ -394,4 +474,68 @@ test "reject dispatch without type and non-dispatch parseEvent" {
     var parsed = try parsePayload(std.testing.allocator, "{\"op\":0,\"d\":{}}");
     defer parsed.deinit();
     try std.testing.expectError(error.MissingEventType, parseDispatch(std.testing.allocator, parsed.payload, parsed.arena.allocator()));
+}
+
+test "parser rejects malformed and truncated JSON" {
+    if (parsePayload(std.testing.allocator, "{")) |parsed| {
+        var owned = parsed;
+        owned.deinit();
+        return error.TestUnexpectedSuccess;
+    } else |_| {}
+    if (parseEvent(std.testing.allocator, "{\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\"")) |parsed| {
+        var owned = parsed;
+        owned.deinit();
+        return error.TestUnexpectedSuccess;
+    } else |_| {}
+    if (parsePayload(std.testing.allocator, "not-json")) |parsed| {
+        var owned = parsed;
+        owned.deinit();
+        return error.TestUnexpectedSuccess;
+    } else |_| {}
+}
+
+test "C2C without user_openid has no conversation route" {
+    const bytes =
+        \\{"id":"evt-c2c","op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"m1","content":"hi","author":{"username":"x"}}}
+    ;
+    var parsed = try parseEvent(std.testing.allocator, bytes);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.conversation() == null);
+    try std.testing.expect(parsed.routeOpenId() == null);
+    try std.testing.expect(parsed.speakerOpenId() == null);
+}
+
+test "group payload missing group_openid is rejected" {
+    const bytes =
+        \\{"id":"evt-g","op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"m2","content":"hi","author":{"member_openid":"MEM"}}}
+    ;
+    try std.testing.expectError(error.MissingField, parseEvent(std.testing.allocator, bytes));
+}
+
+test "same id string stays isolated across C2C and group" {
+    const c2c =
+        \\{"id":"evt-a","op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"m","content":"hi","author":{"user_openid":"SAME"}}}
+    ;
+    const group =
+        \\{"id":"evt-b","op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"id":"m","content":"hi","group_openid":"SAME","author":{"member_openid":"SAME"}}}
+    ;
+    var parsed_c2c = try parseEvent(std.testing.allocator, c2c);
+    defer parsed_c2c.deinit();
+    var parsed_group = try parseEvent(std.testing.allocator, group);
+    defer parsed_group.deinit();
+    try std.testing.expect(parsed_c2c.conversation().?.kind == .c2c);
+    try std.testing.expect(parsed_group.conversation().?.kind == .group);
+    try std.testing.expectEqualStrings("SAME", parsed_c2c.routeOpenId().?);
+    try std.testing.expectEqualStrings("SAME", parsed_group.routeOpenId().?);
+    try std.testing.expectEqualStrings("SAME", parsed_group.speakerOpenId().?);
+}
+
+test "msg_idx is distinct from ref_msg_idx" {
+    const bytes =
+        \\{"op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"q","content":"thanks","message_scene":{"ext":["ref_msg_idx=REF","msg_idx=NEW"]}}}
+    ;
+    var parsed = try parseEvent(std.testing.allocator, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("NEW", parsed.msgIdx().?);
+    try std.testing.expectEqualStrings("REF", sceneValue(parsed.event.c2c_message_create.message_scene, "ref_msg_idx").?);
 }

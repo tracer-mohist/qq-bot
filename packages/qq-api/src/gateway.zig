@@ -137,15 +137,10 @@ pub const Gateway = struct {
             },
             .reconnect => return error.ReconnectRequested,
             .invalid_session => {
-                const resumable = switch (parsed.payload.d) {
-                    .bool => |v| v,
-                    else => false,
-                };
-                if (!resumable) {
-                    if (self.session_id) |id| self.allocator.free(id);
-                    self.session_id = null;
-                    self.last_seq = null;
-                }
+                // Official pages do not document opcode 9 `d`. Drop the session and Identify.
+                if (self.session_id) |id| self.allocator.free(id);
+                self.session_id = null;
+                self.last_seq = null;
                 return error.InvalidSession;
             },
             .dispatch => try self.handleDispatch(bytes, parsed),
@@ -596,13 +591,13 @@ test "invalid session false clears resume state" {
     try std.testing.expect(gw.last_seq == null);
 }
 
-test "invalid session true keeps resume state" {
+test "invalid session true still drops resume state" {
     var gw = testGateway();
     defer gw.deinit();
     try gw.handlePayload(null, "{\"op\":0,\"s\":8,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-8\"}}");
     try std.testing.expectError(error.InvalidSession, gw.handlePayload(null, "{\"op\":9,\"d\":true}"));
-    try std.testing.expectEqualStrings("sess-8", gw.session_id.?);
-    try std.testing.expectEqual(@as(?i64, 8), gw.last_seq);
+    try std.testing.expect(gw.session_id == null);
+    try std.testing.expect(gw.last_seq == null);
 }
 
 test "invalid session without boolean clears resume state" {
@@ -929,12 +924,12 @@ test "non-resumable invalid session identifies again" {
     try std.testing.expect(!state.saw_resume.load(.acquire));
 }
 
-test "resumable invalid session resumes on reconnect" {
+test "invalid session identifies again even when d is true" {
     const io = std.testing.io;
     var state: ResumeMock = .{
         .io = io,
         .server = undefined,
-        .scenario = .invalid_then_resume,
+        .scenario = .invalid_then_identify,
     };
     const port = try startResumeMock(&state);
     defer state.server.deinit(io);
@@ -965,9 +960,10 @@ test "resumable invalid session resumes on reconnect" {
     defer gw.deinit();
 
     try std.testing.expectError(error.InvalidSession, gw.runOnce());
-    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expect(gw.session_id == null);
 
+    state.saw_identify.store(false, .release);
     try std.testing.expectError(error.Disconnected, gw.runOnce());
-    try std.testing.expect(state.saw_resume.load(.acquire));
-    try std.testing.expect(state.resume_has_session.load(.acquire));
+    try std.testing.expect(state.saw_identify.load(.acquire));
+    try std.testing.expect(!state.saw_resume.load(.acquire));
 }

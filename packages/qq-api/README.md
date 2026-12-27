@@ -21,13 +21,13 @@ Import the module as `qq_api`. The root re-exports the typed surface used by `ap
 
 - `Credentials`, `credentialsFromMap`, `Session`
 - `parseEvent`, `ParsedEvent`, `C2cMessage`, `GroupMessage`
-- `ParsedEvent.msgId`, `ParsedEvent.msgIdx`, `ParsedEvent.conversation`, and dispatch `sequence`
+- `ParsedEvent.msgId`, `ParsedEvent.msgIdx`, `ParsedEvent.conversation`, `ParsedEvent.ingress`, and dispatch `sequence`
 - `rest.Client` send and reply helpers, plus `ReplySeq` for `(msg_id, msg_seq)`
 - `gateway.Gateway` Identify, Heartbeat, Resume, and reconnect
 - `webhook.handle` and `webhook.Server` as the optional callback transport
 - `redact` for log-safe credential scrubbing
 
-Durable dedupe, journals, and conversation actors stay in the application. This package only exposes `event_id`, `msg_id`, `msg_idx`, and gateway `s`.
+Durable dedupe, journals, and conversation actors stay in the application. This package exposes `event_id`, `msg_id`, `msg_idx`, gateway `s`, typed openids, and the shared ingress fields `t`, `chat_kind`, `route_openid`, and `speaker_openid`.
 
 ## Fixtures
 

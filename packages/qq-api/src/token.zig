@@ -25,10 +25,18 @@ pub const Credentials = struct {
 pub const env_id_name = "QQ_BOT_APP_ID";
 pub const env_secret_name = "QQ_BOT_APP_SECRET";
 
+fn isBlank(value: []const u8) bool {
+    if (value.len == 0) return true;
+    for (value) |c| {
+        if (!std.ascii.isWhitespace(c)) return false;
+    }
+    return true;
+}
+
 pub fn credentialsFromMap(map: *const std.process.Environ.Map) error{MissingCredentials}!Credentials {
     const app_id = map.get(env_id_name) orelse return error.MissingCredentials;
     const secret = map.get(env_secret_name) orelse return error.MissingCredentials;
-    if (app_id.len == 0 or secret.len == 0) return error.MissingCredentials;
+    if (isBlank(app_id) or isBlank(secret)) return error.MissingCredentials;
     return .{ .app_id = app_id, .client_secret = secret };
 }
 
@@ -253,6 +261,8 @@ test "credentialsFromMap reads QQ env names only" {
     const creds = try credentialsFromMap(&map);
     try std.testing.expectEqualStrings("app-1", creds.app_id);
     try std.testing.expectEqualStrings("secret-1", creds.client_secret);
+    try map.put(env_secret_name, "   ");
+    try std.testing.expectError(error.MissingCredentials, credentialsFromMap(&map));
 }
 
 test "parse token business error on HTTP-equivalent body" {

@@ -29,6 +29,7 @@ pub const ParsedEvent = event.ParsedEvent;
 pub const ParsedPayload = event.ParsedPayload;
 pub const Conversation = event.Conversation;
 pub const ConversationKind = event.ConversationKind;
+pub const Ingress = event.Ingress;
 pub const OutgoingMessage = rest.OutgoingMessage;
 pub const StreamChunk = rest.StreamChunk;
 pub const SendResult = rest.SendResult;
@@ -108,6 +109,8 @@ test "typed fixtures expose C2C and group identity fields" {
     const c2c_conv = c2c.conversation().?;
     try std.testing.expect(c2c_conv.kind == .c2c);
     try std.testing.expectEqualStrings("USEROPENID", c2c_conv.id);
+    try std.testing.expectEqualStrings("USEROPENID", c2c.ingress().speaker_openid.?);
+    try std.testing.expectEqualStrings("C2C_MESSAGE_CREATE", c2c.ingress().t);
 
     var group = try parseEvent(std.testing.allocator, fixtures.group_at_message_create);
     defer group.deinit();
@@ -118,6 +121,8 @@ test "typed fixtures expose C2C and group identity fields" {
     const group_conv = group.conversation().?;
     try std.testing.expect(group_conv.kind == .group);
     try std.testing.expectEqualStrings("GROUPOPENID", group_conv.id);
+    try std.testing.expectEqualStrings("MEMBEROPENID", group.ingress().speaker_openid.?);
+    try std.testing.expectEqualStrings("GROUP_AT_MESSAGE_CREATE", group.ingress().t);
 }
 
 test "typed fixtures parse token gateway webhook and REST samples" {
@@ -145,8 +150,10 @@ test "typed fixtures parse token gateway webhook and REST samples" {
     var sent = try rest.parseSendResult(std.testing.allocator, fixtures.rest_send_ok);
     defer sent.deinit();
     try std.testing.expectEqualStrings("ROBOT1.0_ok", sent.result.id);
-    const expired = rest.parseApiError(std.testing.allocator, 200, fixtures.rest_token_expired).?;
+    var expired = rest.parseApiError(std.testing.allocator, 200, fixtures.rest_token_expired).?;
+    defer expired.deinit();
     try std.testing.expectEqual(@as(?i64, 40011027), expired.err_code);
+    try std.testing.expectEqualStrings("trace-fixture", expired.trace_id.?);
 }
 
 test {

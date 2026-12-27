@@ -72,7 +72,15 @@ pub const SendResult = struct {
 pub const ApiError = struct {
     http_status: u16,
     err_code: ?i64 = null,
-    trace_id: ?[]const u8 = null,
+    trace_id: ?[]u8 = null,
+    allocator: ?std.mem.Allocator = null,
+
+    pub fn deinit(self: *ApiError) void {
+        if (self.trace_id) |trace| {
+            if (self.allocator) |allocator| allocator.free(trace);
+        }
+        self.* = undefined;
+    }
 };
 
 pub const ParsedResult = struct {
@@ -90,6 +98,7 @@ pub const ParsedResult = struct {
 pub const Error = error{
     InvalidOpenId,
     InvalidSuggestPrompt,
+    InvalidReplyKey,
     RequestFailed,
     ApiRejected,
     InvalidResponse,
@@ -119,6 +128,7 @@ pub const Client = struct {
     pub fn sendC2c(self: *Client, user_openid: []const u8, message: OutgoingMessage) !ParsedResult {
         try validateOpenId(user_openid);
         try validateSuggest(message.suggest_prompt);
+        try validateReplyKeys(message.msg_id, message.event_id);
         const path = try joinPath(self.allocator, "/v2/users/", user_openid, "/messages");
         defer self.allocator.free(path);
         return self.postJson(path, message);
@@ -127,6 +137,7 @@ pub const Client = struct {
     pub fn sendGroup(self: *Client, group_openid: []const u8, message: OutgoingMessage) !ParsedResult {
         try validateOpenId(group_openid);
         try validateSuggest(message.suggest_prompt);
+        try validateReplyKeys(message.msg_id, message.event_id);
         const path = try joinPath(self.allocator, "/v2/groups/", group_openid, "/messages");
         defer self.allocator.free(path);
         return self.postJson(path, message);
@@ -153,6 +164,7 @@ pub const Client = struct {
     pub fn sendC2cStream(self: *Client, user_openid: []const u8, chunk: StreamChunk) !ParsedResult {
         try validateOpenId(user_openid);
         try validateSuggest(chunk.suggest_prompt);
+        try validateReplyKeys(chunk.msg_id, chunk.event_id);
         const path = try joinPath(self.allocator, "/v2/users/", user_openid, "/stream_messages");
         defer self.allocator.free(path);
         return self.postJson(path, chunk);
@@ -195,7 +207,8 @@ pub const Client = struct {
             };
 
             const status: u16 = @backingInt(fetch_result.status);
-            const parsed_err = parseApiError(self.allocator, status, response_writer.written());
+            var parsed_err = parseApiError(self.allocator, status, response_writer.written());
+            defer if (parsed_err) |*api_err| api_err.deinit();
             if (parsed_err) |api_err| {
                 log.warn("REST rejected status={d} err_code={?d}", .{ api_err.http_status, api_err.err_code });
                 if (!refreshed and api_err.err_code == 40011027) {
@@ -248,17 +261,33 @@ pub fn parseApiError(allocator: std.mem.Allocator, status: u16, body: []const u8
     }
     const obj = parsed.value.object;
     const err_code = if (obj.get("err_code")) |v| jsonInt(v) else if (obj.get("code")) |v| jsonInt(v) else null;
+    const trace_id = dupeTraceId(allocator, obj.get("trace_id"));
     if (err_code) |code| {
         if (code != 0) {
             return .{
                 .http_status = status,
                 .err_code = code,
-                .trace_id = if (obj.get("trace_id")) |t| if (t == .string) t.string else null else null,
+                .trace_id = trace_id,
+                .allocator = if (trace_id != null) allocator else null,
             };
         }
     }
-    if (status < 200 or status >= 300) return .{ .http_status = status, .err_code = err_code };
+    if (status < 200 or status >= 300) {
+        return .{
+            .http_status = status,
+            .err_code = err_code,
+            .trace_id = trace_id,
+            .allocator = if (trace_id != null) allocator else null,
+        };
+    }
+    if (trace_id) |trace| allocator.free(trace);
     return null;
+}
+
+fn dupeTraceId(allocator: std.mem.Allocator, value: ?std.json.Value) ?[]u8 {
+    const item = value orelse return null;
+    if (item != .string or item.string.len == 0) return null;
+    return allocator.dupe(u8, item.string) catch null;
 }
 
 pub fn isRetryable(err: ApiError) bool {
@@ -276,6 +305,10 @@ fn backoff(io: std.Io, attempt: u8) !void {
     const base_ms: i64 = @as(i64, 200) << @intCast(attempt);
     const extra_ms: i64 = jitter[0] % 100;
     try io.sleep(.fromMilliseconds(base_ms + extra_ms), .awake);
+}
+
+fn validateReplyKeys(msg_id: ?[]const u8, event_id: ?[]const u8) Error!void {
+    if (msg_id != null and event_id != null) return error.InvalidReplyKey;
 }
 
 fn validateOpenId(openid: []const u8) Error!void {
@@ -382,10 +415,12 @@ test "parse send result and api error" {
     try std.testing.expectEqualStrings("ROBOT1.0_ok", parsed.result.id);
     try std.testing.expectEqualStrings("REF", parsed.result.ext_info.?.ref_idx.?);
 
-    const err = parseApiError(std.testing.allocator, 200,
+    var err = parseApiError(std.testing.allocator, 200,
         \\{"err_code":40034005,"message":"expired","trace_id":"abc"}
     ).?;
+    defer err.deinit();
     try std.testing.expectEqual(@as(?i64, 40034005), err.err_code);
+    try std.testing.expectEqualStrings("abc", err.trace_id.?);
     try std.testing.expect(!isRetryable(err));
     try std.testing.expect(isRetryable(.{ .http_status = 200, .err_code = 40011027 }));
     try std.testing.expect(isRetryable(.{ .http_status = 500, .err_code = 50011003 }));
@@ -394,6 +429,7 @@ test "parse send result and api error" {
 test "reject invalid openid and suggest_prompt" {
     try std.testing.expectError(error.InvalidOpenId, validateOpenId(""));
     try std.testing.expectError(error.InvalidOpenId, validateOpenId("a/b"));
+    try std.testing.expectError(error.InvalidReplyKey, validateReplyKeys("m", "e"));
     try std.testing.expectError(error.InvalidSuggestPrompt, validateSuggest(&.{.{ .text = "" }}));
     const too_many = [_]SuggestPrompt{ .{ .text = "a" }, .{ .text = "b" }, .{ .text = "c" }, .{ .text = "d" } };
     try std.testing.expectError(error.InvalidSuggestPrompt, validateSuggest(&too_many));
@@ -449,11 +485,12 @@ fn handleMock(state: *MockState, stream: std.Io.net.Stream) !void {
 
         var body_buf: [1024]u8 = undefined;
         const body_reader = try request.readerExpectContinue(&body_buf);
-        const body = try body_reader.allocRemaining(std.heap.page_allocator, .limited(1024));
-        const n = @min(body.len, state.last_body.len);
-        @memcpy(state.last_body[0..n], body[0..n]);
-        state.last_body_len = n;
-        std.heap.page_allocator.free(body);
+        state.last_body_len = 0;
+        while (state.last_body_len < state.last_body.len) {
+            const n = body_reader.readSliceShort(state.last_body[state.last_body_len..]) catch break;
+            if (n == 0) break;
+            state.last_body_len += n;
+        }
 
         const keep_alive = request.head.keep_alive;
         if (std.mem.eql(u8, target, "/app/getAppAccessToken")) {

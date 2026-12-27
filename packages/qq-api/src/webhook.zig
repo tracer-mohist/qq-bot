@@ -40,15 +40,16 @@ pub const Response = struct {
 };
 
 pub fn handle(allocator: std.mem.Allocator, io: std.Io, config: Config, req: Request) !Response {
-    if (req.signature_hex != null or req.timestamp != null) {
-        try verifyRequest(io, config, req);
-    }
+    // Every callback, including opcode 13 validation, must present Ed25519 headers.
+    // Unsigned validation would otherwise sign attacker-chosen event_ts || plain_token.
+    try verifyRequest(allocator, io, config, req);
 
     if (config.app_id) |expected| {
-        if (req.app_id) |got| {
-            if (!std.mem.eql(u8, expected, got)) {
-                return jsonResponse(allocator, .unauthorized, "{\"error\":\"app_id_mismatch\"}");
-            }
+        const got = req.app_id orelse {
+            return jsonResponse(allocator, .unauthorized, "{\"error\":\"app_id_missing\"}");
+        };
+        if (!std.mem.eql(u8, expected, got)) {
+            return jsonResponse(allocator, .unauthorized, "{\"error\":\"app_id_mismatch\"}");
         }
     }
 
@@ -62,12 +63,7 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, config: Config, req: Req
     switch (op) {
         .http_callback_validation => return handleValidation(allocator, config, payload),
         .heartbeat => return handleHeartbeat(allocator, payload),
-        .dispatch => {
-            if (req.signature_hex == null or req.timestamp == null) {
-                return jsonResponse(allocator, .unauthorized, "{\"error\":\"missing_signature\"}");
-            }
-            return handleDispatch(allocator, config, payload, req.body);
-        },
+        .dispatch => return handleDispatch(allocator, config, payload, req.body),
         else => {
             log.info("ignored webhook opcode {d}", .{payload.payload.op});
             return jsonResponse(allocator, .ok, "{\"op\":12,\"d\":0}");
@@ -75,7 +71,7 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, config: Config, req: Req
     }
 }
 
-fn verifyRequest(io: std.Io, config: Config, req: Request) !void {
+fn verifyRequest(allocator: std.mem.Allocator, io: std.Io, config: Config, req: Request) !void {
     const signature_hex = req.signature_hex orelse return error.MissingSignature;
     const timestamp = req.timestamp orelse return error.MissingSignature;
     if (config.max_skew_seconds > 0) {
@@ -84,7 +80,7 @@ fn verifyRequest(io: std.Io, config: Config, req: Request) !void {
         const skew = if (now >= ts) now - ts else ts - now;
         if (skew > config.max_skew_seconds) return error.TimestampSkew;
     }
-    try sign.verify(config.secret, timestamp, req.body, signature_hex);
+    try sign.verify(allocator, config.secret, timestamp, req.body, signature_hex);
 }
 
 fn handleValidation(allocator: std.mem.Allocator, config: Config, payload: event.ParsedPayload) !Response {
@@ -92,7 +88,7 @@ fn handleValidation(allocator: std.mem.Allocator, config: Config, payload: event
         return jsonResponse(allocator, .bad_request, "{\"error\":\"invalid_validation\"}");
     };
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signValidation(config.secret, parsed.event_ts, parsed.plain_token, &hex);
+    try sign.signValidation(allocator, config.secret, parsed.event_ts, parsed.plain_token, &hex);
 
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -201,20 +197,31 @@ pub const Server = struct {
             var owned_count: usize = 0;
             defer for (owned_headers[0..owned_count]) |item| self.allocator.free(item);
 
+            var duplicate_header = false;
             while (headers.next()) |header| {
-                if (std.ascii.eqlIgnoreCase(header.name, "X-Signature-Ed25519")) {
-                    owned_headers[owned_count] = try self.allocator.dupe(u8, header.value);
-                    signature_hex = owned_headers[owned_count];
-                    owned_count += 1;
-                } else if (std.ascii.eqlIgnoreCase(header.name, "X-Signature-Timestamp")) {
-                    owned_headers[owned_count] = try self.allocator.dupe(u8, header.value);
-                    timestamp = owned_headers[owned_count];
-                    owned_count += 1;
-                } else if (std.ascii.eqlIgnoreCase(header.name, "X-Bot-Appid")) {
-                    owned_headers[owned_count] = try self.allocator.dupe(u8, header.value);
-                    app_id = owned_headers[owned_count];
-                    owned_count += 1;
+                const slot: *?[]const u8 = if (std.ascii.eqlIgnoreCase(header.name, "X-Signature-Ed25519"))
+                    &signature_hex
+                else if (std.ascii.eqlIgnoreCase(header.name, "X-Signature-Timestamp"))
+                    &timestamp
+                else if (std.ascii.eqlIgnoreCase(header.name, "X-Bot-Appid"))
+                    &app_id
+                else
+                    continue;
+                if (slot.* != null or owned_count >= owned_headers.len) {
+                    duplicate_header = true;
+                    break;
                 }
+                owned_headers[owned_count] = try self.allocator.dupe(u8, header.value);
+                slot.* = owned_headers[owned_count];
+                owned_count += 1;
+            }
+            if (duplicate_header) {
+                try request.respond("{\"error\":\"duplicate_header\"}", .{
+                    .status = .bad_request,
+                    .keep_alive = false,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
+                return;
             }
 
             var body_buf: [4096]u8 = undefined;
@@ -247,15 +254,31 @@ pub const Server = struct {
 };
 
 test "validation callback returns official signature" {
+    const secret = "DG5g3B4j9X2KOErG";
     const body = "{\"d\":{\"plain_token\":\"Arq0D5A61EgUu4OxUvOp\",\"event_ts\":\"1725442341\"},\"op\":13}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
     var response = try handle(std.testing.allocator, std.testing.io, .{
-        .secret = "DG5g3B4j9X2KOErG",
+        .secret = secret,
         .max_skew_seconds = 0,
-    }, .{ .body = body });
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .body = body,
+    });
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqual(std.http.Status.ok, response.status);
     try std.testing.expect(std.mem.indexOf(u8, response.body, "Arq0D5A61EgUu4OxUvOp") != null);
     try std.testing.expect(std.mem.indexOf(u8, response.body, "87befc99c42c651b3aac0278e71ada338433ae26fcb24307bdc5ad38c1adc2d01bcfcadc0842edac85e85205028a1132afe09280305f13aa6909ffc2d652c706") != null);
+}
+
+test "unsigned validation does not sign chosen tokens" {
+    const body = "{\"d\":{\"plain_token\":\"Arq0D5A61EgUu4OxUvOp\",\"event_ts\":\"1725442341\"},\"op\":13}";
+    try std.testing.expectError(error.MissingSignature, handle(std.testing.allocator, std.testing.io, .{
+        .secret = "DG5g3B4j9X2KOErG",
+        .max_skew_seconds = 0,
+    }, .{ .body = body }));
 }
 
 test "dispatch requires a valid signature and acks" {
@@ -263,7 +286,7 @@ test "dispatch requires a valid signature and acks" {
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
     const ts = "1725442341";
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
 
     var seen: bool = false;
     const Ctx = struct {
@@ -291,12 +314,10 @@ test "dispatch requires a valid signature and acks" {
 
 test "dispatch rejects missing or bad signatures" {
     const body = "{\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\"}}";
-    var missing = try handle(std.testing.allocator, std.testing.io, .{
+    try std.testing.expectError(error.MissingSignature, handle(std.testing.allocator, std.testing.io, .{
         .secret = "DG5g3B4j9X2KOErG",
         .max_skew_seconds = 0,
-    }, .{ .body = body });
-    defer missing.deinit(std.testing.allocator);
-    try std.testing.expectEqual(std.http.Status.unauthorized, missing.status);
+    }, .{ .body = body }));
 
     try std.testing.expectError(error.SignatureRejected, handle(std.testing.allocator, std.testing.io, .{
         .secret = "DG5g3B4j9X2KOErG",
@@ -313,7 +334,7 @@ test "webhook rejects truncated signature and missing timestamp pair" {
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
     const ts = "1725442341";
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
 
     try std.testing.expectError(error.InvalidSignatureLength, handle(std.testing.allocator, std.testing.io, .{
         .secret = secret,
@@ -346,7 +367,7 @@ test "webhook rejects tampered body wrong secret and high signature bits" {
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
     const ts = "1725442341";
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
 
     try std.testing.expectError(error.SignatureRejected, handle(std.testing.allocator, std.testing.io, .{
         .secret = secret,
@@ -388,7 +409,7 @@ test "webhook rejects timestamp skew and invalid timestamp" {
     var old_buf: [32]u8 = undefined;
     const old_ts = try std.fmt.bufPrint(&old_buf, "{d}", .{now - 1000});
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, old_ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, old_ts, body, &hex);
 
     try std.testing.expectError(error.TimestampSkew, handle(std.testing.allocator, io, .{
         .secret = secret,
@@ -414,7 +435,7 @@ test "webhook app_id mismatch and matching app_id" {
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"GROUP_AT_MESSAGE_CREATE\",\"d\":{\"id\":\"m2\",\"content\":\"yo\",\"group_openid\":\"G\",\"author\":{\"member_openid\":\"M\"}}}";
     const ts = "1725442341";
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
 
     var mismatch = try handle(std.testing.allocator, std.testing.io, .{
         .secret = secret,
@@ -459,7 +480,7 @@ test "webhook handler failure acks with d=1" {
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
     const ts = "1725442341";
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
 
     const Ctx = struct {
         fn onEvent(_: ?*anyopaque, _: *event.ParsedEvent) bool {
@@ -480,12 +501,45 @@ test "webhook handler failure acks with d=1" {
 }
 
 test "webhook heartbeat opcode returns seq ack" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"op\":1,\"d\":9}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
     var response = try handle(std.testing.allocator, std.testing.io, .{
-        .secret = "DG5g3B4j9X2KOErG",
+        .secret = secret,
         .max_skew_seconds = 0,
-    }, .{ .body = "{\"op\":1,\"d\":9}" });
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .body = body,
+    });
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("{\"op\":11,\"d\":9}", response.body);
+
+    try std.testing.expectError(error.MissingSignature, handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, .{ .body = body }));
+}
+
+test "configured app_id rejects a missing header" {
+    const secret = "DG5g3B4j9X2KOErG";
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    const ts = "1725442341";
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
+    var missing = try handle(std.testing.allocator, std.testing.io, .{
+        .secret = secret,
+        .app_id = "app-expected",
+        .max_skew_seconds = 0,
+    }, .{
+        .signature_hex = &hex,
+        .timestamp = ts,
+        .body = body,
+    });
+    defer missing.deinit(std.testing.allocator);
+    try std.testing.expectEqual(std.http.Status.unauthorized, missing.status);
 }
 
 test "http server accepts a signed dispatch" {
@@ -510,7 +564,7 @@ test "http server accepts a signed dispatch" {
     var ts_buf: [32]u8 = undefined;
     const ts = try std.fmt.bufPrint(&ts_buf, "{d}", .{ts_now});
     var hex: [sign.signature_hex_length]u8 = undefined;
-    try sign.signHex(secret, ts, body, &hex);
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
 
     var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
     defer http.deinit();
@@ -572,4 +626,45 @@ test "http server rejects a bad signature" {
         .keep_alive = false,
     });
     try std.testing.expectEqual(std.http.Status.unauthorized, result.status);
+}
+
+test "http server rejects duplicate signature headers" {
+    const io = std.testing.io;
+    const secret = "DG5g3B4j9X2KOErG";
+    var server = try Server.listen(std.testing.allocator, io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, "127.0.0.1", 0);
+    const bound = server.port();
+    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    defer {
+        server.stop();
+        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
+            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        } else |_| {}
+        thread.join();
+    }
+
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{bound});
+    var response_writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer response_writer.deinit();
+    const zeros: [128]u8 = @splat('0');
+    const result = try http.fetch(.{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = body,
+        .response_writer = &response_writer.writer,
+        .extra_headers = &.{
+            .{ .name = "X-Signature-Ed25519", .value = &zeros },
+            .{ .name = "X-Signature-Ed25519", .value = &zeros },
+            .{ .name = "X-Signature-Timestamp", .value = "1725442341" },
+            .{ .name = "content-type", .value = "application/json" },
+        },
+        .keep_alive = false,
+    });
+    try std.testing.expectEqual(std.http.Status.bad_request, result.status);
 }
