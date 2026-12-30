@@ -292,10 +292,19 @@ pub const App = struct {
         defer self.webhook_server = null;
         defer server.deinit();
         server.serve() catch |serve_err| {
-            try server.stop();
+            server.stop() catch |stop_err| {
+                self.logStopFailure(stop_err);
+            };
             return serve_err;
         };
-        try server.stop();
+        server.stop() catch |stop_err| {
+            if (self.handler_error) |err| {
+                self.logStopFailure(stop_err);
+                try logErrName(self.io, "handler stopped", err);
+                return err;
+            }
+            return stop_err;
+        };
         if (self.handler_error) |err| {
             try logErrName(self.io, "handler stopped", err);
             return err;
@@ -337,20 +346,26 @@ pub const App = struct {
 
     fn containInboundError(self: *App, err: anyerror) bool {
         logErrName(self.io, "reply failed", err) catch |log_err| {
-            self.handler_error = log_err;
+            if (self.handler_error == null) self.handler_error = log_err;
             if (self.gateway) |gateway| gateway.stop();
             if (self.webhook_server) |server| server.stop() catch |stop_err| {
-                self.handler_error = stop_err;
+                self.logStopFailure(stop_err);
             };
             return true;
         };
         if (err != error.OutOfMemory and !self.persist_failed) return false;
-        self.handler_error = err;
+        if (self.handler_error == null) self.handler_error = err;
         if (self.gateway) |gateway| gateway.stop();
         if (self.webhook_server) |server| server.stop() catch |stop_err| {
-            self.handler_error = stop_err;
+            self.logStopFailure(stop_err);
         };
         return true;
+    }
+
+    fn logStopFailure(self: *App, stop_err: anyerror) void {
+        logErrName(self.io, "webhook stop failed", stop_err) catch |log_err| {
+            if (self.handler_error == null) self.handler_error = log_err;
+        };
     }
 
     fn notePersistFailure(self: *App, err: anyerror) anyerror {
