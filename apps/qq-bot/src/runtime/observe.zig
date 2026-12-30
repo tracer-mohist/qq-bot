@@ -9,7 +9,6 @@ const Io = std.Io;
 const ports = @import("../ports.zig");
 
 pub const redacted_label = "[redacted]";
-const min_secret_len = 8;
 const max_secrets = 4;
 
 const Bound = struct {
@@ -29,7 +28,7 @@ pub fn bind(io: Io, secrets: []const []const u8) void {
         .io = io,
     };
     for (secrets) |secret| {
-        if (secret.len < min_secret_len) continue;
+        if (secret.len == 0) continue;
         if (bound.secret_count >= max_secrets) break;
         bound.secrets[bound.secret_count] = secret;
         bound.secret_count += 1;
@@ -48,9 +47,21 @@ pub fn logFn(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    var msg_buf: [1024]u8 = undefined;
-    const msg = std.fmt.bufPrint(&msg_buf, format, args) catch format;
-    emitStd(level, @tagName(scope), msg) catch {};
+    logFnEmit(level, @tagName(scope), format, args) catch |err| {
+        std.debug.panic("operational log failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn logFnEmit(
+    level: std.log.Level,
+    scope: []const u8,
+    comptime format: []const u8,
+    args: anytype,
+) !void {
+    var allocating: Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer allocating.deinit();
+    try allocating.writer.print(format, args);
+    try emitStd(level, scope, allocating.written());
 }
 
 pub fn logStd(level: std.log.Level, scope: []const u8, msg: []const u8) !void {
@@ -93,38 +104,54 @@ fn levelText(level: std.log.Level) []const u8 {
 }
 
 fn emitStd(level: std.log.Level, scope: []const u8, msg: []const u8) !void {
-    var allocating: Io.Writer.Allocating = .init(std.heap.page_allocator);
+    const allocator = std.heap.page_allocator;
+    const redacted_scope = try redactAlloc(allocator, scope);
+    defer allocator.free(redacted_scope);
+    const redacted_msg = try redactAlloc(allocator, msg);
+    defer allocator.free(redacted_msg);
+
+    var allocating: Io.Writer.Allocating = .init(allocator);
     defer allocating.deinit();
     try std.json.Stringify.value(.{
         .level = levelText(level),
-        .scope = scope,
-        .msg = msg,
+        .scope = redacted_scope,
+        .msg = redacted_msg,
     }, .{}, &allocating.writer);
     try writeLine(allocating.written());
 }
 
 fn emitApp(level: std.log.Level, event: []const u8, err: ?anyerror) !void {
-    var allocating: Io.Writer.Allocating = .init(std.heap.page_allocator);
+    const allocator = std.heap.page_allocator;
+    const redacted_event = try redactAlloc(allocator, event);
+    defer allocator.free(redacted_event);
+
+    var allocating: Io.Writer.Allocating = .init(allocator);
     defer allocating.deinit();
     if (err) |value| {
         try std.json.Stringify.value(.{
             .level = levelText(level),
             .scope = "qq_bot",
-            .event = event,
+            .event = redacted_event,
             .err = @errorName(value),
         }, .{}, &allocating.writer);
     } else {
         try std.json.Stringify.value(.{
             .level = levelText(level),
             .scope = "qq_bot",
-            .event = event,
+            .event = redacted_event,
         }, .{}, &allocating.writer);
     }
     try writeLine(allocating.written());
 }
 
 fn emitInbound(message: ports.InboundMessage, include_body: bool) !void {
-    var allocating: Io.Writer.Allocating = .init(std.heap.page_allocator);
+    const allocator = std.heap.page_allocator;
+    const redacted_id = try redactAlloc(allocator, message.message_id);
+    defer allocator.free(redacted_id);
+    const redacted_content = try redactAlloc(allocator, message.content);
+    defer allocator.free(redacted_content);
+
+    var allocating: Io.Writer.Allocating = .init(allocator);
     defer allocating.deinit();
     if (include_body) {
         try std.json.Stringify.value(.{
@@ -132,8 +159,8 @@ fn emitInbound(message: ports.InboundMessage, include_body: bool) !void {
             .scope = "qq_bot",
             .event = "inbound",
             .kind = @tagName(message.kind),
-            .message_id = message.message_id,
-            .content = message.content,
+            .message_id = redacted_id,
+            .content = redacted_content,
         }, .{}, &allocating.writer);
     } else {
         try std.json.Stringify.value(.{
@@ -141,7 +168,7 @@ fn emitInbound(message: ports.InboundMessage, include_body: bool) !void {
             .scope = "qq_bot",
             .event = "inbound",
             .kind = @tagName(message.kind),
-            .message_id = message.message_id,
+            .message_id = redacted_id,
         }, .{}, &allocating.writer);
     }
     try writeLine(allocating.written());
@@ -152,7 +179,7 @@ fn writeLine(raw: []const u8) !void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
 
-    const redacted = try redactAlloc(std.heap.page_allocator, raw);
+    const redacted = try redactJsonAlloc(std.heap.page_allocator, raw);
     defer std.heap.page_allocator.free(redacted);
 
     if (capture_allocator) |allocator| {
@@ -179,17 +206,47 @@ fn redactAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     if (!bound_ready) return current;
     var index: usize = 0;
     while (index < bound.secret_count) : (index += 1) {
-        const secret = bound.secrets[index];
-        if (secret.len < min_secret_len) continue;
-        while (std.mem.indexOf(u8, current, secret)) |idx| {
-            const next_len = current.len - secret.len + redacted_label.len;
-            const next = try allocator.alloc(u8, next_len);
-            @memcpy(next[0..idx], current[0..idx]);
-            @memcpy(next[idx..][0..redacted_label.len], redacted_label);
-            @memcpy(next[idx + redacted_label.len ..], current[idx + secret.len ..]);
-            allocator.free(current);
-            current = next;
-        }
+        current = try replaceAll(allocator, current, bound.secrets[index]);
+    }
+    return current;
+}
+
+fn redactJsonAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var current = try redactAlloc(allocator, input);
+    errdefer allocator.free(current);
+    if (!bound_ready) return current;
+    var index: usize = 0;
+    while (index < bound.secret_count) : (index += 1) {
+        const escaped = try jsonEscapedAlloc(allocator, bound.secrets[index]);
+        defer allocator.free(escaped);
+        if (std.mem.eql(u8, escaped, bound.secrets[index])) continue;
+        current = try replaceAll(allocator, current, escaped);
+    }
+    return current;
+}
+
+fn jsonEscapedAlloc(allocator: std.mem.Allocator, secret: []const u8) ![]u8 {
+    var allocating: Io.Writer.Allocating = .init(allocator);
+    defer allocating.deinit();
+    try std.json.Stringify.value(secret, .{}, &allocating.writer);
+    const quoted = allocating.written();
+    if (quoted.len < 2) return allocator.dupe(u8, secret);
+    return allocator.dupe(u8, quoted[1 .. quoted.len - 1]);
+}
+
+fn replaceAll(allocator: std.mem.Allocator, current_in: []u8, needle: []const u8) ![]u8 {
+    var current = current_in;
+    if (needle.len == 0) return current;
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, current, search_from, needle)) |idx| {
+        const next_len = current.len - needle.len + redacted_label.len;
+        const next = try allocator.alloc(u8, next_len);
+        @memcpy(next[0..idx], current[0..idx]);
+        @memcpy(next[idx..][0..redacted_label.len], redacted_label);
+        @memcpy(next[idx + redacted_label.len ..], current[idx + needle.len ..]);
+        allocator.free(current);
+        current = next;
+        search_from = idx + redacted_label.len;
     }
     return current;
 }
@@ -261,6 +318,45 @@ test "operational logs redact bound secrets" {
     try std.testing.expect(std.mem.indexOf(u8, captured(), "super-secret-value") == null);
     try std.testing.expect(std.mem.indexOf(u8, captured(), "deepseek-secret-key") == null);
     try std.testing.expect(std.mem.indexOf(u8, captured(), redacted_label) != null);
+}
+
+test "operational logs redact a short bound secret" {
+    const io = std.testing.io;
+    bind(io, &.{"short7x"});
+    defer unbind();
+    startCapture(std.testing.allocator);
+    defer stopCapture();
+
+    try logStd(.info, "qq_bot", "token short7x here");
+    try logInbound(.{
+        .kind = .c2c,
+        .message_id = "m-short",
+        .content = "token short7x here",
+        .user_openid = "u1",
+    }, true);
+    try std.testing.expect(std.mem.indexOf(u8, captured(), "short7x") == null);
+    try std.testing.expect(std.mem.indexOf(u8, captured(), redacted_label) != null);
+}
+
+test "operational logs redact a bound secret that JSON-escapes" {
+    const io = std.testing.io;
+    const secret = "ab\"cdefg";
+    bind(io, &.{secret});
+    defer unbind();
+    startCapture(std.testing.allocator);
+    defer stopCapture();
+
+    try logStd(.info, "qq_bot", "token ab\"cdefg here");
+    try logInbound(.{
+        .kind = .c2c,
+        .message_id = "m-quote",
+        .content = "token ab\"cdefg here",
+        .user_openid = "u1",
+    }, true);
+    const line = captured();
+    try std.testing.expect(std.mem.indexOf(u8, line, secret) == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "ab\\\"cdefg") == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, redacted_label) != null);
 }
 
 test "error events use the same JSON format" {
