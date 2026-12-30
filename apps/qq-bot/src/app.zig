@@ -271,6 +271,7 @@ pub const App = struct {
         if (self.gateway_session.len > 0) {
             gateway.session_id = try self.allocator.dupe(u8, self.gateway_session);
             gateway.last_seq = self.committed_seq;
+            if (self.committed_seq) |seq| gateway.commitSeq(seq);
         }
         try gateway.run();
         if (self.handler_error) |err| {
@@ -341,6 +342,7 @@ pub const App = struct {
                     self.dedup.markAcked(&keys);
                 }
             }
+            try self.publishResumeWatermark(message);
             return;
         }
 
@@ -359,6 +361,7 @@ pub const App = struct {
                 const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
                 defer self.allocator.free(fallback);
                 try self.commitAndSend(message, keys, fallback);
+                try self.publishResumeWatermark(message);
                 return;
             };
         }
@@ -369,16 +372,30 @@ pub const App = struct {
                 const fallback = try self.ctx.content.render(self.allocator, .copy_internal_error, "", self.runtime.bot_name);
                 defer self.allocator.free(fallback);
                 try self.commitAndSend(message, keys, fallback);
+                try self.publishResumeWatermark(message);
                 return;
             },
         };
         defer self.allocator.free(reply);
         try self.commitAndSend(message, keys, reply);
-        if (message.sequence) |seq| self.committed_seq = seq;
+        try self.publishResumeWatermark(message);
+    }
+
+    fn publishResumeWatermark(self: *App, message: ports.InboundMessage) !void {
         if (self.gateway) |gateway| {
             if (gateway.session_id) |sid| {
                 try replaceOwned(self.allocator, &self.gateway_session, sid);
             }
+        }
+        if (message.sequence) |seq| {
+            const previous = self.committed_seq;
+            self.committed_seq = seq;
+            self.persistNow() catch |err| {
+                self.committed_seq = previous;
+                return err;
+            };
+            if (self.gateway) |gateway| gateway.commitSeq(seq);
+            return;
         }
         try self.persistNow();
     }
@@ -1450,4 +1467,172 @@ test "app resumes pending narration at interval 400" {
     const resumed = app.games.getByChannel("group:g-pn", null).?;
     try std.testing.expect(resumed.phase == .action_collection);
     try std.testing.expect(resumed.deadline_ms > app.clock.clock().nowMs());
+}
+
+fn testGateway(io: Io) live.Gateway {
+    return .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = undefined,
+        .tokens = undefined,
+        .api_base = "http://127.0.0.1",
+        .options = .{},
+    };
+}
+
+fn attachTestGateway(app: *App, gateway: *live.Gateway, session_id: []const u8) !void {
+    gateway.session_id = try std.testing.allocator.dupe(u8, session_id);
+    app.gateway = gateway;
+}
+
+test "durable commit publishes the resume watermark" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    var gateway = testGateway(io);
+    defer gateway.deinit();
+    try attachTestGateway(&app, &gateway, "sess-wm");
+    defer app.gateway = null;
+    try app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-wm",
+        .content = "/help",
+        .user_openid = "u-wm",
+        .event_id = "e-wm",
+        .sequence = 7,
+    });
+    try std.testing.expectEqual(@as(?i64, 7), app.committed_seq);
+    try std.testing.expectEqual(@as(?i64, 7), gateway.committed_seq);
+    try std.testing.expectEqualStrings("sess-wm", app.gateway_session);
+}
+
+test "restart restores the committed resume watermark" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        var gateway = testGateway(io);
+        defer gateway.deinit();
+        try attachTestGateway(&app, &gateway, "sess-rs");
+        defer app.gateway = null;
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-rs-wm",
+            .content = "/help",
+            .user_openid = "u-rs-wm",
+            .event_id = "e-rs-wm",
+            .sequence = 11,
+        });
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(?i64, 11), app.committed_seq);
+    try std.testing.expectEqualStrings("sess-rs", app.gateway_session);
+    var gateway = live.Gateway{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = undefined,
+        .tokens = undefined,
+        .api_base = "http://127.0.0.1",
+        .options = .{},
+    };
+    defer gateway.deinit();
+    gateway.session_id = try std.testing.allocator.dupe(u8, app.gateway_session);
+    gateway.last_seq = app.committed_seq;
+    if (app.committed_seq) |seq| gateway.commitSeq(seq);
+    try std.testing.expectEqual(@as(?i64, 11), gateway.committed_seq);
+    try std.testing.expect(gateway.session_id != null);
+}
+
+test "watermark stays put until the dispatch is durable" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        var gateway = testGateway(io);
+        try attachTestGateway(&app, &gateway, "sess-hold");
+        app.crash_point = .after_intent;
+        try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-hold",
+            .content = "/help",
+            .user_openid = "u-hold",
+            .event_id = "e-hold",
+            .sequence = 5,
+        }));
+        try std.testing.expect(app.committed_seq == null);
+        try std.testing.expect(gateway.committed_seq == null);
+        app.gateway = null;
+        gateway.deinit();
+        app.deinit();
+    }
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    try std.testing.expect(app.committed_seq == null);
+}
+
+test "persist failure does not advance the resume watermark" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const blocker = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir", .{dir_path});
+    defer std.testing.allocator.free(blocker);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    var gateway = testGateway(io);
+    defer gateway.deinit();
+    try attachTestGateway(&app, &gateway, "sess-pf");
+    defer app.gateway = null;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "x" });
+    app.runtime.data_dir = blocker;
+    app.persist_on_deinit = false;
+    try std.testing.expectError(error.NotDir, app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-pf-wm",
+        .content = "/help",
+        .user_openid = "u-pf-wm",
+        .event_id = "e-pf-wm",
+        .sequence = 8,
+    }));
+    try std.testing.expect(app.committed_seq == null);
+    try std.testing.expect(gateway.committed_seq == null);
+    try std.testing.expect(app.persist_failed);
+}
+
+test "gateway handler publishes the fixture dispatch sequence" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer app.deinit();
+    var gateway = testGateway(io);
+    defer gateway.deinit();
+    try attachTestGateway(&app, &gateway, "sess-fix");
+    defer app.gateway = null;
+    var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.c2c_message_create);
+    defer parsed.deinit();
+    App.onGatewayEvent(&app, &parsed);
+    try std.testing.expect(app.handler_error == null);
+    try std.testing.expectEqual(@as(?i64, 2), app.committed_seq);
+    try std.testing.expectEqual(@as(?i64, 2), gateway.committed_seq);
 }

@@ -33,6 +33,9 @@ pub const Mock = struct {
     session_id: []const u8 = "e2e-session",
     identified: std.atomic.Value(bool) = .init(false),
     resumed: std.atomic.Value(bool) = .init(false),
+    resume_seq: std.atomic.Value(i64) = .init(-1),
+    resume_session_ok: std.atomic.Value(bool) = .init(false),
+    last_dispatch_seq: std.atomic.Value(i64) = .init(0),
     drop_ws: std.atomic.Value(bool) = .init(false),
     ws_connected: std.atomic.Value(bool) = .init(false),
     ws: ?*std.http.Server.WebSocket = null,
@@ -162,6 +165,7 @@ pub const Mock = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.seq += 1;
+        self.last_dispatch_seq.store(self.seq, .seq_cst);
         return self.seq;
     }
 
@@ -306,6 +310,7 @@ fn recordReply(
 
 fn serveWebsocket(mock: *Mock, stream: Io.net.Stream, ws: *std.http.Server.WebSocket) !void {
     mock.drop_ws.store(false, .seq_cst);
+    mock.wake_requested.store(false, .seq_cst);
     mock.mutex.lockUncancelable(mock.io);
     mock.ws = ws;
     mock.ws_stream = stream;
@@ -365,6 +370,18 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
         6 => {
             mock.resumed.store(true, .seq_cst);
             mock.identified.store(true, .seq_cst);
+            if (parsed.value.d) |data| {
+                if (data == .object) {
+                    if (data.object.get("seq")) |seq_val| {
+                        if (seq_val == .integer) mock.resume_seq.store(seq_val.integer, .seq_cst);
+                    }
+                    if (data.object.get("session_id")) |sid| {
+                        if (sid == .string and std.mem.eql(u8, sid.string, mock.session_id)) {
+                            mock.resume_session_ok.store(true, .seq_cst);
+                        }
+                    }
+                }
+            }
             try ws.writeMessage("{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}", .text);
         },
         else => {},
