@@ -263,6 +263,7 @@ pub const App = struct {
                 .shard = .{ self.runtime.shard_id, self.runtime.shard_count },
                 .handler = onGatewayEvent,
                 .handler_ctx = self,
+                .reconnect_backoff_ms = self.runtime.reconnect_backoff_ms,
             },
         };
         defer gateway.deinit();

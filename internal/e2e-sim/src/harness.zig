@@ -77,6 +77,7 @@ const LiveApp = struct {
                 .deepseek_base_url = harness.modelBase(),
                 .data_dir = data_dir,
                 .outbox_min_interval_ms = 0,
+                .reconnect_backoff_ms = 20,
             }, .{
                 .app_id = qq_mock.dummy_app_id,
                 .app_secret = qq_mock.dummy_credential,

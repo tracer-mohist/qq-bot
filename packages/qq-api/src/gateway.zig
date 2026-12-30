@@ -27,8 +27,16 @@ pub const Options = struct {
     shard: [2]u32 = default_shard,
     handler: ?Handler = null,
     handler_ctx: ?*anyopaque = null,
-    max_reconnects: u32 = 8,
+    reconnect_backoff_ms: u32 = 1000,
 };
+
+/// Exponential reconnect delay from the configured base, capped at 32 times that base.
+pub fn reconnectDelayMs(base_ms: u32, attempt: u32) u32 {
+    if (base_ms == 0) return 0;
+    const shift: u5 = @intCast(@min(attempt, 5));
+    const delay = @as(u64, base_ms) << shift;
+    return @intCast(@min(delay, std.math.maxInt(u32)));
+}
 
 pub const CloseAction = enum {
     resume_session,
@@ -67,6 +75,9 @@ pub const Gateway = struct {
     committed_seq: ?i64 = null,
     last_close_code: ?u16 = null,
     heartbeat_interval_ms: u32 = 45000,
+    reconnect_attempt: u32 = 0,
+    last_backoff_ms: std.atomic.Value(u32) = .init(0),
+    max_backoff_ms: std.atomic.Value(u32) = .init(0),
     stop_flag: std.atomic.Value(bool) = .init(false),
     write_mutex: std.Io.Mutex = .init,
     socket: ?*Socket = null,
@@ -105,8 +116,7 @@ pub const Gateway = struct {
     }
 
     pub fn run(self: *Gateway) !void {
-        var attempt: u32 = 0;
-        while (!self.stop_flag.load(.acquire) and attempt <= self.options.max_reconnects) : (attempt += 1) {
+        while (!self.stop_flag.load(.acquire)) {
             self.runOnce() catch |err| {
                 log.warn("gateway session ended: {s}", .{@errorName(err)});
                 if (self.stop_flag.load(.acquire)) return;
@@ -114,12 +124,25 @@ pub const Gateway = struct {
                     error.GatewayStopped, error.GatewayFatal => return err,
                     else => {},
                 }
-                try backoff(self.io, attempt);
+                try self.sleepReconnectBackoff();
                 continue;
             };
             return;
         }
-        return error.ReconnectLimit;
+    }
+
+    fn sleepReconnectBackoff(self: *Gateway) !void {
+        const delay = reconnectDelayMs(self.options.reconnect_backoff_ms, self.reconnect_attempt);
+        self.last_backoff_ms.store(delay, .release);
+        const previous_max = self.max_backoff_ms.load(.acquire);
+        if (delay > previous_max) self.max_backoff_ms.store(delay, .release);
+        self.reconnect_attempt += 1;
+        if (delay == 0) return;
+        try self.io.sleep(.fromMilliseconds(delay), .awake);
+    }
+
+    fn markHealthySession(self: *Gateway) void {
+        self.reconnect_attempt = 0;
     }
 
     fn runOnce(self: *Gateway) !void {
@@ -222,10 +245,12 @@ pub const Gateway = struct {
             if (self.session_id) |id| self.allocator.free(id);
             self.session_id = try self.allocator.dupe(u8, ready.session_id);
             self.committed_seq = null;
+            self.markHealthySession();
             log.info("gateway ready", .{});
             return;
         }
         if (std.mem.eql(u8, type_name, "RESUMED")) {
+            self.markHealthySession();
             log.info("gateway resumed", .{});
             return;
         }
@@ -345,12 +370,6 @@ fn encodeJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     errdefer writer.deinit();
     try std.json.Stringify.value(value, .{ .emit_null_optional_fields = true }, &writer.writer);
     return writer.toOwnedSlice();
-}
-
-fn backoff(io: std.Io, attempt: u32) !void {
-    const shift: u6 = @intCast(@min(attempt, 5));
-    const ms: i64 = @as(i64, 250) << shift;
-    try io.sleep(.fromMilliseconds(ms), .awake);
 }
 
 const Socket = struct {
@@ -829,6 +848,7 @@ const ResumeScenario = enum {
     reconnect_then_resume,
     invalid_then_identify,
     invalid_then_resume,
+    drop_before_ready,
 };
 
 const ResumeMock = struct {
@@ -837,6 +857,7 @@ const ResumeMock = struct {
     port: u16 = 0,
     scenario: ResumeScenario,
     close_code: ?u16 = null,
+    drop_count: u32 = 0,
     stop: std.atomic.Value(bool) = .init(false),
     ws_hits: std.atomic.Value(u32) = .init(0),
     saw_identify: std.atomic.Value(bool) = .init(false),
@@ -912,7 +933,12 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
         }
     }
 
-    if (hit == 0) {
+    if (state.scenario == .drop_before_ready and hit < state.drop_count) {
+        return;
+    }
+
+    const first_healthy = hit == 0 or (state.scenario == .drop_before_ready and hit == state.drop_count);
+    if (first_healthy) {
         try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
         if (state.close_code) |code| {
             var payload: [2]u8 = undefined;
@@ -921,7 +947,7 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
             return;
         }
         switch (state.scenario) {
-            .reconnect_then_resume => try ws.writeMessage("{\"op\":7}", .text),
+            .reconnect_then_resume, .drop_before_ready => try ws.writeMessage("{\"op\":7}", .text),
             .invalid_then_identify => try ws.writeMessage("{\"op\":9,\"d\":false}", .text),
             .invalid_then_resume => try ws.writeMessage("{\"op\":9,\"d\":true}", .text),
         }
@@ -1138,7 +1164,7 @@ fn startCloseGateway(state: *ResumeMock, gw: *Gateway, tokens: *token.Manager, h
         .http = http,
         .tokens = tokens,
         .api_base = api_base,
-        .options = .{ .max_reconnects = 2 },
+        .options = .{ .reconnect_backoff_ms = 1 },
     };
 }
 
@@ -1285,6 +1311,7 @@ test "close 4914 and 4001 do not blindly retry" {
 
     try std.testing.expectError(error.GatewayStopped, gw.run());
     try std.testing.expectEqual(@as(?u16, 4914), gw.last_close_code);
+    try std.testing.expectEqual(@as(u32, 1), state.ws_hits.load(.acquire));
 
     state.close_code = 4001;
     state.ws_hits.store(0, .release);
@@ -1293,4 +1320,143 @@ test "close 4914 and 4001 do not blindly retry" {
     defer gw_fatal.deinit();
     try std.testing.expectError(error.GatewayFatal, gw_fatal.run());
     try std.testing.expectEqual(@as(?u16, 4001), gw_fatal.last_close_code);
+    try std.testing.expectEqual(@as(u32, 1), state.ws_hits.load(.acquire));
+}
+
+test "reconnect delay uses the configured base and caps" {
+    try std.testing.expectEqual(@as(u32, 1000), reconnectDelayMs(1000, 0));
+    try std.testing.expectEqual(@as(u32, 2000), reconnectDelayMs(1000, 1));
+    try std.testing.expectEqual(@as(u32, 4000), reconnectDelayMs(1000, 2));
+    try std.testing.expectEqual(@as(u32, 32000), reconnectDelayMs(1000, 5));
+    try std.testing.expectEqual(@as(u32, 32000), reconnectDelayMs(1000, 9));
+    try std.testing.expectEqual(@as(u32, 40), reconnectDelayMs(40, 0));
+    try std.testing.expectEqual(@as(u32, 0), reconnectDelayMs(0, 3));
+}
+
+const RunCapture = struct {
+    gw: *Gateway,
+    err: ?anyerror = null,
+
+    fn run(self: *RunCapture) void {
+        self.gw.run() catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+fn waitWsHits(state: *ResumeMock, min_hits: u32) !void {
+    var spins: u32 = 0;
+    while (state.ws_hits.load(.acquire) < min_hits) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try state.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "transient disconnects retry past the old process budget" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{ .reconnect_backoff_ms = 1 },
+    };
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 10);
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+    try std.testing.expect(state.ws_hits.load(.acquire) >= 10);
+}
+
+test "healthy session resets the reconnect budget" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .drop_before_ready,
+        .drop_count = 3,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{ .reconnect_backoff_ms = 8 },
+    };
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 4);
+    var spins: u32 = 0;
+    while (gw.max_backoff_ms.load(.acquire) < 32 or gw.last_backoff_ms.load(.acquire) != 8) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 32), gw.max_backoff_ms.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 8), gw.last_backoff_ms.load(.acquire));
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
 }
