@@ -518,10 +518,13 @@ fn dispatchLoop(queue: *DispatchQueue) void {
         while (queue.items.items.len == 0 and !queue.closed) {
             queue.cond.waitUncancelable(queue.gateway.io, &queue.mutex);
         }
-        if (queue.abandon or (queue.items.items.len == 0 and queue.closed)) {
+        if (queue.items.items.len == 0) {
             queue.mutex.unlock(queue.gateway.io);
             return;
         }
+        // On backlog, finish the in-flight item so it can commit, then leave
+        // the rest queued for Resume replay instead of draining them here.
+        const abandon_after_item = queue.abandon;
         const raw = queue.items.orderedRemove(0);
         queue.mutex.unlock(queue.gateway.io);
         queue.gateway.handleQueuedDispatch(raw) catch |err| {
@@ -531,6 +534,11 @@ fn dispatchLoop(queue: *DispatchQueue) void {
             };
         };
         queue.gateway.allocator.free(raw);
+        if (abandon_after_item) return;
+        queue.mutex.lockUncancelable(queue.gateway.io);
+        const abandoned = queue.abandon;
+        queue.mutex.unlock(queue.gateway.io);
+        if (abandoned) return;
     }
 }
 
@@ -2156,10 +2164,15 @@ test "dispatch backlog reconnects without exceeding queue capacity" {
         if (!joined) run_thread.join();
     }
 
-    try waitWsHits(&state, 2);
-    try std.testing.expect(handler.started.load(.acquire));
-    try std.testing.expectEqual(dispatch_queue_capacity, gw.dispatch_queue_high_water.load(.acquire));
     var spins: u32 = 0;
+    while (!handler.started.load(.acquire)) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try waitWsHits(&state, 2);
+    try std.testing.expect(gw.dispatch_queue_high_water.load(.acquire) <= dispatch_queue_capacity);
+    try std.testing.expectEqual(dispatch_queue_capacity, gw.dispatch_queue_high_water.load(.acquire));
+    spins = 0;
     while (!state.saw_resume.load(.acquire)) : (spins += 1) {
         if (spins > 400) return error.Timeout;
         try io.sleep(.fromMilliseconds(10), .awake);
