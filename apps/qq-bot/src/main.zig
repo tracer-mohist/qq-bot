@@ -3,36 +3,44 @@
 const std = @import("std");
 const config = @import("config.zig");
 const app_mod = @import("app.zig");
+const observe = @import("runtime/observe.zig");
+
+const std_options: std.Options = .{
+    .logFn = observe.logFn,
+};
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    observe.bind(io, &.{});
+    defer observe.unbind();
+
     var loaded = config.load(io, init.gpa, init.environ_map) catch |err| {
-        try logFail(io, err);
+        try observe.logError("startup failed", err);
         return err;
     };
     defer loaded.deinit();
+    observe.bind(io, &.{
+        loaded.secrets.app_secret,
+        loaded.secrets.deepseek_api_key,
+    });
 
-    var runtime_app = try app_mod.App.init(init.gpa, io, init.minimal.environ, loaded.runtime, loaded.secrets);
+    var runtime_app = app_mod.App.init(init.gpa, io, init.minimal.environ, loaded.runtime, loaded.secrets) catch |err| {
+        try observe.logError("startup failed", err);
+        return err;
+    };
     const run_result = runtime_app.run();
     const deinit_result = runtime_app.deinit();
     if (run_result) |_| {
         deinit_result catch |err| {
-            try logFail(io, err);
+            try observe.logError("startup failed", err);
             return err;
         };
     } else |run_err| {
         deinit_result catch |deinit_err| {
-            try logFail(io, deinit_err);
+            try observe.logError("startup failed", deinit_err);
         };
         return run_err;
     }
-}
-
-fn logFail(io: std.Io, err: anyerror) !void {
-    var buf: [256]u8 = undefined;
-    var writer = std.Io.File.Writer.init(.stderr(), io, &buf);
-    try writer.interface.print("startup failed: {s}\n", .{@errorName(err)});
-    try writer.interface.flush();
 }
 
 pub const ports = @import("ports.zig");
@@ -61,6 +69,7 @@ test {
     _ = @import("runtime/persist.zig");
     _ = @import("runtime/dedup.zig");
     _ = @import("runtime/log.zig");
+    _ = @import("runtime/observe.zig");
     _ = @import("runtime/actor.zig");
     _ = @import("runtime/thinking.zig");
     _ = @import("trpg/decide.zig");
