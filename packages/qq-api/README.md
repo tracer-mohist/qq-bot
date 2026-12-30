@@ -24,7 +24,7 @@ Import the module as `qq_api`. The root re-exports the typed surface used by `ap
 - `ParsedEvent.msgId`, `ParsedEvent.msgIdx`, `ParsedEvent.conversation`, `ParsedEvent.ingress`, and dispatch `sequence`
 - `rest.Client` send and reply helpers, plus `ReplySeq` for `(msg_id, msg_seq)`
 - rejected REST sends return `http_status` and `err_code` on `SendOutcome.rejected`
-- `gateway.Gateway` Identify, Heartbeat, Resume, and reconnect; an unacknowledged heartbeat closes the socket when the next one is due and reconnects, preferring Resume; dispatch handling does not block heartbeat ACK processing; a full dispatch queue closes the socket and reconnects, preferring Resume; transient disconnects retry with capped `reconnect_backoff_ms`, and a healthy session resets that budget; close 4008 waits twice the capped backoff and keeps the session; reconnect delay is at least 30 seconds so `GET /gateway` stays within 2 per minute
+- `gateway.Gateway` Identify, Heartbeat, Resume, and reconnect; an unacknowledged heartbeat closes the socket when the next one is due and reconnects, preferring Resume; dispatch handling does not block heartbeat ACK processing; a full dispatch queue closes the socket and reconnects, preferring Resume; transient disconnects retry with capped `reconnect_backoff_ms`, and a healthy session resets that budget; close 4008 waits twice the capped backoff and keeps the session; reconnect delay is at least 32 seconds so `GET /gateway` stays within 2 per minute
 - `Gateway.commitSeq` supplies the committed Resume `seq`; close codes follow the edge-contract table
 - `webhook.handle` and `webhook.Server` as the optional callback transport
 - `redact` for log-safe credential scrubbing

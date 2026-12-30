@@ -38,8 +38,9 @@ pub const Options = struct {
 
 /// Documented GET /gateway limit is 2 queries per minute.
 pub const gateway_fetch_per_minute: u32 = 2;
-/// 60_000 / 2. Reconnect delay is floored to this interval; there is no second limiter.
-pub const default_gateway_fetch_min_interval_ms: u32 = 60_000 / gateway_fetch_per_minute;
+/// Floor above 30s so instantaneous reconnects cannot fetch at t=0, t=30s, and t=60s.
+/// 32s matches the default capped reconnect delay. There is no second limiter.
+pub const default_gateway_fetch_min_interval_ms: u32 = 32_000;
 
 /// Exponential reconnect delay from the configured base, capped at 32 times that base.
 pub fn reconnectDelayMs(base_ms: u32, attempt: u32) u32 {
@@ -1938,16 +1939,30 @@ test "close 4008 delay is longer than the capped reconnect backoff" {
 
 test "GET /gateway pacing floors reconnect delay at 2 per minute" {
     try std.testing.expectEqual(@as(u32, 2), gateway_fetch_per_minute);
-    try std.testing.expectEqual(@as(u32, 30_000), default_gateway_fetch_min_interval_ms);
-    try std.testing.expectEqual(@as(u32, 30_000), pacedReconnectDelayMs(1000, 0, 30_000));
-    try std.testing.expectEqual(@as(u32, 30_000), pacedReconnectDelayMs(1000, 1, 30_000));
-    try std.testing.expectEqual(@as(u32, 32_000), pacedReconnectDelayMs(1000, 5, 30_000));
+    try std.testing.expectEqual(@as(u32, 32_000), default_gateway_fetch_min_interval_ms);
+    try std.testing.expect(default_gateway_fetch_min_interval_ms > 30_000);
+    try std.testing.expect(@as(u64, default_gateway_fetch_min_interval_ms) * 2 > 60_000);
+    try std.testing.expectEqual(@as(u32, 32_000), pacedReconnectDelayMs(1000, 0, 32_000));
+    try std.testing.expectEqual(@as(u32, 32_000), pacedReconnectDelayMs(1000, 1, 32_000));
+    try std.testing.expectEqual(@as(u32, 32_000), pacedReconnectDelayMs(1000, 5, 32_000));
     try std.testing.expectEqual(@as(u32, 1_000), pacedReconnectDelayMs(1000, 0, 0));
-    try std.testing.expectEqual(@as(u32, 64_000), pacedRateLimitDelayMs(1000, 30_000));
-    try std.testing.expect(pacedRateLimitDelayMs(1000, 30_000) > pacedReconnectDelayMs(1000, 5, 30_000));
-    try std.testing.expectEqual(@as(u32, 60_000), pacedRateLimitDelayMs(1, 30_000));
-    try std.testing.expect(pacedRateLimitDelayMs(1, 30_000) > pacedReconnectDelayMs(1, 5, 30_000));
+    try std.testing.expectEqual(@as(u32, 64_000), pacedRateLimitDelayMs(1000, 32_000));
+    try std.testing.expect(pacedRateLimitDelayMs(1000, 32_000) > pacedReconnectDelayMs(1000, 5, 32_000));
+    try std.testing.expectEqual(@as(u32, 64_000), pacedRateLimitDelayMs(1, 32_000));
+    try std.testing.expect(pacedRateLimitDelayMs(1, 32_000) > pacedReconnectDelayMs(1, 5, 32_000));
     try std.testing.expectEqual(@as(u32, 64), pacedRateLimitDelayMs(1, 0));
+
+    const minute_ms: u64 = 60_000;
+    const first: u64 = 0;
+    const second = first + default_gateway_fetch_min_interval_ms;
+    const third = second + default_gateway_fetch_min_interval_ms;
+    try std.testing.expect(second <= minute_ms);
+    try std.testing.expect(third > minute_ms);
+    var fetches_in_closed_minute: u32 = 0;
+    if (first <= minute_ms) fetches_in_closed_minute += 1;
+    if (second <= minute_ms) fetches_in_closed_minute += 1;
+    if (third <= minute_ms) fetches_in_closed_minute += 1;
+    try std.testing.expectEqual(@as(u32, 2), fetches_in_closed_minute);
 }
 
 const RunCapture = struct {
