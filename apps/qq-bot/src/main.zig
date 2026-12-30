@@ -3,16 +3,19 @@
 const std = @import("std");
 const config = @import("config.zig");
 const app_mod = @import("app.zig");
-const observe = @import("runtime/observe.zig");
+pub const observe = @import("runtime/observe.zig");
 
-const std_options: std.Options = .{
+pub const std_options: std.Options = .{
     .logFn = observe.logFn,
 };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     observe.bind(io, &.{});
-    defer observe.unbind();
+    defer {
+        observe.reportDropped() catch {};
+        observe.unbind();
+    }
 
     var loaded = config.load(io, init.gpa, init.environ_map) catch |err| {
         try observe.logError("startup failed", err);
@@ -69,7 +72,7 @@ test {
     _ = @import("runtime/persist.zig");
     _ = @import("runtime/dedup.zig");
     _ = @import("runtime/log.zig");
-    _ = @import("runtime/observe.zig");
+    _ = observe;
     _ = @import("runtime/actor.zig");
     _ = @import("runtime/thinking.zig");
     _ = @import("trpg/decide.zig");

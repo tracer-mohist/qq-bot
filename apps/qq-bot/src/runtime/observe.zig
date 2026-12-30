@@ -22,6 +22,8 @@ var bound_ready = false;
 var mutex: Io.Mutex = .init;
 var capture_allocator: ?std.mem.Allocator = null;
 var capture_buf: std.ArrayList(u8) = .empty;
+var dropped_lines: std.atomic.Value(u64) = .init(0);
+var write_fail_for_test: std.atomic.Value(bool) = .init(false);
 
 pub fn bind(io: Io, secrets: []const []const u8) void {
     bound = .{
@@ -47,8 +49,8 @@ pub fn logFn(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    logFnEmit(level, @tagName(scope), format, args) catch |err| {
-        std.debug.panic("operational log failed: {s}", .{@errorName(err)});
+    logFnEmit(level, @tagName(scope), format, args) catch {
+        _ = dropped_lines.fetchAdd(1, .seq_cst);
     };
 }
 
@@ -70,6 +72,28 @@ pub fn logStd(level: std.log.Level, scope: []const u8, msg: []const u8) !void {
 
 pub fn logError(event: []const u8, err: anyerror) !void {
     try emitApp(.err, event, err);
+}
+
+pub fn droppedCount() u64 {
+    return dropped_lines.load(.seq_cst);
+}
+
+pub fn resetDropped() void {
+    dropped_lines.store(0, .seq_cst);
+}
+
+pub fn failWrites(fail: bool) void {
+    write_fail_for_test.store(fail, .seq_cst);
+}
+
+pub fn reportDropped() !void {
+    const count = dropped_lines.swap(0, .seq_cst);
+    if (count == 0) return;
+    errdefer _ = dropped_lines.fetchAdd(count, .seq_cst);
+
+    var buf: [64]u8 = undefined;
+    const event = try std.fmt.bufPrint(&buf, "dropped log lines: {d}", .{count});
+    try logError(event, error.WriteFailed);
 }
 
 pub fn logInbound(message: ports.InboundMessage, log_message_bodies: bool) !void {
@@ -178,6 +202,8 @@ fn writeLine(raw: []const u8) !void {
     const io = currentIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
+
+    if (write_fail_for_test.load(.seq_cst)) return error.WriteFailed;
 
     const redacted = try redactJsonAlloc(std.heap.page_allocator, raw);
     defer std.heap.page_allocator.free(redacted);
@@ -357,6 +383,30 @@ test "operational logs redact a bound secret that JSON-escapes" {
     try std.testing.expect(std.mem.indexOf(u8, line, secret) == null);
     try std.testing.expect(std.mem.indexOf(u8, line, "ab\\\"cdefg") == null);
     try std.testing.expect(std.mem.indexOf(u8, line, redacted_label) != null);
+}
+
+test "logFn drops a line when the writer fails and continues" {
+    const io = std.testing.io;
+    bind(io, &.{});
+    defer unbind();
+    startCapture(std.testing.allocator);
+    defer stopCapture();
+    resetDropped();
+    failWrites(true);
+    defer failWrites(false);
+
+    logFn(.info, .qq_api_gateway, "hello {s}", .{"world"});
+    try std.testing.expectEqual(@as(usize, 0), captured().len);
+    try std.testing.expectEqual(@as(u64, 1), droppedCount());
+
+    failWrites(false);
+    logFn(.info, .qq_api_gateway, "after drop", .{});
+    try std.testing.expect(std.mem.indexOf(u8, captured(), "\"msg\":\"after drop\"") != null);
+
+    try reportDropped();
+    try std.testing.expect(std.mem.indexOf(u8, captured(), "\"level\":\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured(), "\"event\":\"dropped log lines: 1\"") != null);
+    try std.testing.expectEqual(@as(u64, 0), droppedCount());
 }
 
 test "error events use the same JSON format" {
