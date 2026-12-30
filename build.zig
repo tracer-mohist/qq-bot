@@ -153,6 +153,20 @@ fn addAppTests(
     });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
+    const scoped_log_probe_mod = b.createModule(.{
+        .root_source_file = b.path("apps/qq-bot/tests/scoped_log_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    scoped_log_probe_mod.addImport("qq_bot", qq_bot_app.module("qq_bot"));
+    const scoped_log_probe = b.addExecutable(.{
+        .name = "scoped-log-probe",
+        .root_module = scoped_log_probe_mod,
+    });
+    const run_scoped_log_probe = b.addRunArtifact(scoped_log_probe);
+    run_scoped_log_probe.expectExitCode(0);
+    test_step.dependOn(&run_scoped_log_probe.step);
+
     const integration_mod = b.createModule(.{
         .root_source_file = b.path("apps/qq-bot/tests/integration.zig"),
         .target = target,

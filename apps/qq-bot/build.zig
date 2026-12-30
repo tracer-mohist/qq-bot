@@ -28,6 +28,17 @@ pub fn build(b: *std.Build) void {
         .root_module = mod,
     });
 
+    const scoped_log_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/scoped_log_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    scoped_log_probe_mod.addImport("qq_bot", mod);
+    const scoped_log_probe = b.addExecutable(.{
+        .name = "scoped-log-probe",
+        .root_module = scoped_log_probe_mod,
+    });
+
     const integration_mod = b.createModule(.{
         .root_source_file = b.path("tests/integration.zig"),
         .target = target,
@@ -43,6 +54,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(integration_tests).step);
+    const run_scoped_log_probe = b.addRunArtifact(scoped_log_probe);
+    run_scoped_log_probe.expectExitCode(0);
+    test_step.dependOn(&run_scoped_log_probe.step);
 }
 
 fn addPackageImports(

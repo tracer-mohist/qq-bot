@@ -19,6 +19,7 @@ const persist = @import("runtime/persist.zig");
 const clock_mod = @import("runtime/clock.zig");
 const actor_mod = @import("runtime/actor.zig");
 const log_mod = @import("runtime/log.zig");
+const observe = @import("runtime/observe.zig");
 const deliberation_mod = @import("runtime/thinking.zig");
 const tool_tree = @import("trpg/tools.zig");
 const events = @import("runtime/events.zig");
@@ -149,6 +150,7 @@ pub const App = struct {
         app.qq_session = qq_session;
         app.model_adapter = try live.ModelAdapter.init(allocator, io, environ, runtime);
         app.bindLive();
+        app.bindObserve();
         try app.restore();
         app.persist_on_deinit = true;
         return app;
@@ -165,6 +167,7 @@ pub const App = struct {
         app.offline = true;
         app.mock_qq = MockQq.init(allocator);
         app.bindOffline();
+        app.bindObserve();
         try app.restore();
         app.persist_on_deinit = true;
         return app;
@@ -197,6 +200,7 @@ pub const App = struct {
             };
         }
         self.release();
+        observe.unbind();
         if (persist_err) |err| return err;
     }
 
@@ -257,7 +261,7 @@ pub const App = struct {
 
     fn persistFinalSnapshot(self: *App) !void {
         self.persistNow() catch |err| {
-            logErrName(self.io, "final snapshot failed", err) catch |log_err| return log_err;
+            observe.logError("final snapshot failed", err) catch |log_err| return log_err;
             return err;
         };
     }
@@ -273,6 +277,13 @@ pub const App = struct {
 
     fn ensureBound(self: *App) void {
         if (self.offline) self.bindOffline() else self.bindLive();
+    }
+
+    fn bindObserve(self: *App) void {
+        observe.bind(self.io, &.{
+            self.secrets.app_secret,
+            self.secrets.deepseek_api_key,
+        });
     }
 
     fn makeContext(self: *App, content: ports.Content, model: ports.Model) router.Context {
@@ -326,7 +337,7 @@ pub const App = struct {
         watch_joined = true;
         if (self.stop_error) |err| {
             transport_result catch |transport_err| {
-                logErrName(self.io, "runtime stopped", transport_err) catch |log_err| return log_err;
+                observe.logError("runtime stopped", transport_err) catch |log_err| return log_err;
             };
             try self.persistFinalSnapshot();
             return err;
@@ -364,7 +375,7 @@ pub const App = struct {
         }
         try gateway.run();
         if (self.handler_error) |err| {
-            try logErrName(self.io, "handler stopped", err);
+            try observe.logError("handler stopped", err);
             return err;
         }
     }
@@ -389,13 +400,13 @@ pub const App = struct {
         server.stop() catch |stop_err| {
             if (self.handler_error) |err| {
                 self.logStopFailure(stop_err);
-                try logErrName(self.io, "handler stopped", err);
+                try observe.logError("handler stopped", err);
                 return err;
             }
             return stop_err;
         };
         if (self.handler_error) |err| {
-            try logErrName(self.io, "handler stopped", err);
+            try observe.logError("handler stopped", err);
             return err;
         }
     }
@@ -434,7 +445,7 @@ pub const App = struct {
     }
 
     fn containInboundError(self: *App, err: anyerror) bool {
-        logErrName(self.io, "reply failed", err) catch |log_err| {
+        observe.logError("reply failed", err) catch |log_err| {
             if (self.handler_error == null) self.handler_error = log_err;
             if (self.gateway) |gateway| gateway.stop();
             if (self.webhook_server) |server| server.stop() catch |stop_err| {
@@ -452,7 +463,7 @@ pub const App = struct {
     }
 
     fn logStopFailure(self: *App, stop_err: anyerror) void {
-        logErrName(self.io, "webhook stop failed", stop_err) catch |log_err| {
+        observe.logError("webhook stop failed", stop_err) catch |log_err| {
             if (self.handler_error == null) self.handler_error = log_err;
         };
     }
@@ -464,6 +475,7 @@ pub const App = struct {
 
     pub fn handleAndReply(self: *App, message: ports.InboundMessage) !void {
         self.ensureBound();
+        try observe.logInbound(message, self.ctx.log_message_bodies);
         if (self.offline) try self.mock_qq.noteReceived(message.message_id);
         var seq_buf: [32]u8 = undefined;
         const keys = try dedupKeys(message, &seq_buf);
@@ -786,13 +798,6 @@ fn replaceOwned(allocator: Allocator, current: *[]u8, next: []const u8) Allocato
 
 fn isSendFailure(err: anyerror) bool {
     return err == error.SendFailed or err == error.InvalidPayload;
-}
-
-fn logErrName(io: Io, prefix: []const u8, err: anyerror) !void {
-    var buf: [256]u8 = undefined;
-    var writer = Io.File.Writer.init(.stderr(), io, &buf);
-    try writer.interface.print("{s}: {s}\n", .{ prefix, @errorName(err) });
-    try writer.interface.flush();
 }
 
 var stop_signal_received = std.atomic.Value(bool).init(false);
@@ -2146,4 +2151,82 @@ test "durable snapshot bounds journal.log" {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqual(@as(usize, 0), bytes.len);
+}
+
+test "inbound operational logs omit message bodies by default" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.log_message_bodies = false;
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&app);
+    observe.startCapture(std.testing.allocator);
+    defer observe.stopCapture();
+    try app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-log-body-off",
+        .content = "unique-inbound-body-off",
+        .user_openid = "u-log-body-off",
+        .event_id = "e-log-body-off",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "unique-inbound-body-off") == null);
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "\"message_id\":\"m-log-body-off\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "\"event\":\"inbound\"") != null);
+}
+
+test "inbound operational logs include message bodies when enabled" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.log_message_bodies = true;
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&app);
+    observe.startCapture(std.testing.allocator);
+    defer observe.stopCapture();
+    try app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-log-body-on",
+        .content = "unique-inbound-body-on",
+        .user_openid = "u-log-body-on",
+        .event_id = "e-log-body-on",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "\"content\":\"unique-inbound-body-on\"") != null);
+}
+
+test "operational logs never include bound secrets" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.log_message_bodies = true;
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&app);
+    var secret_buf: [32]u8 = undefined;
+    var key_buf: [32]u8 = undefined;
+    const secret = try std.fmt.bufPrint(&secret_buf, "{s}{s}", .{ "super-", "secret-value" });
+    const api_key = try std.fmt.bufPrint(&key_buf, "{s}{s}", .{ "deepseek-", "secret-key" });
+    app.secrets.app_secret = secret;
+    app.secrets.deepseek_api_key = api_key;
+    app.bindObserve();
+    observe.startCapture(std.testing.allocator);
+    defer observe.stopCapture();
+    try app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-log-secret",
+        .content = "token super-secret-value deepseek-secret-key",
+        .user_openid = "u-log-secret",
+        .event_id = "e-log-secret",
+    });
+    try observe.logError("reply failed", error.SendFailed);
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "super-secret-value") == null);
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "deepseek-secret-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), observe.redacted_label) != null);
 }
