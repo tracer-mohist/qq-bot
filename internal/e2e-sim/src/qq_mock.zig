@@ -108,20 +108,18 @@ pub const Mock = struct {
 
     pub fn wakeGateway(self: *Mock) !void {
         self.wake_requested.store(true, .seq_cst);
-        self.mutex.lockUncancelable(self.io);
-        const ws = self.ws;
-        self.mutex.unlock(self.io);
-        if (ws) |socket| {
-            socket.writeMessage(&.{}, .ping) catch |err| {
-                if (self.drop_ws.load(.seq_cst) or self.stop.load(.seq_cst) or connectionEnded(err)) return;
-                return err;
-            };
-        }
+        // Shut down while the worker still holds the fd. A ping after close
+        // panics with BADF, and an unlocked ping can tear a concurrent write.
+        try self.shutdownWebsocket();
     }
 
     pub fn dropWebsocket(self: *Mock) !void {
         self.drop_ws.store(true, .seq_cst);
         self.identified.store(false, .seq_cst);
+        try self.shutdownWebsocket();
+    }
+
+    fn shutdownWebsocket(self: *Mock) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.ws_stream) |stream| {
@@ -130,6 +128,13 @@ pub const Mock = struct {
                 return err;
             };
         }
+    }
+
+    fn writeWs(self: *Mock, ws: *std.http.Server.WebSocket, payload: []const u8, opcode: std.http.Server.WebSocket.Opcode) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.ws != ws) return error.HttpConnectionClosing;
+        try ws.writeMessage(payload, opcode);
     }
 
     pub fn recordError(self: *Mock, err: anyerror) void {
@@ -182,6 +187,10 @@ fn connectionEnded(err: anyerror) bool {
         err == error.HttpRequestTruncated;
 }
 
+fn websocketDone(mock: *const Mock, err: anyerror) bool {
+    return mock.stop.load(.seq_cst) or mock.drop_ws.load(.seq_cst) or mock.wake_requested.load(.seq_cst) or connectionEnded(err);
+}
+
 fn unblock(mock: *Mock) void {
     const addr = Io.net.IpAddress.parse(net.loopback_host, mock.port()) catch |err| {
         mock.recordError(err);
@@ -225,7 +234,7 @@ fn acceptLoop(mock: *Mock) void {
 fn handleOwned(mock: *Mock, stream: Io.net.Stream) void {
     defer stream.close(mock.io);
     handleConnection(mock, stream) catch |err| {
-        if (mock.stop.load(.seq_cst) or mock.drop_ws.load(.seq_cst) or connectionEnded(err)) return;
+        if (mock.stop.load(.seq_cst) or mock.drop_ws.load(.seq_cst) or mock.wake_requested.load(.seq_cst) or connectionEnded(err)) return;
         mock.recordError(err);
     };
 }
@@ -336,23 +345,23 @@ fn serveWebsocket(mock: *Mock, stream: Io.net.Stream, ws: *std.http.Server.WebSo
     }
 
     // Short interval so Gateway.run can join the heartbeat thread after close 4914.
-    try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":100}}", .text);
+    mock.writeWs(ws, "{\"op\":10,\"d\":{\"heartbeat_interval\":100}}", .text) catch |err| {
+        if (websocketDone(mock, err)) return;
+        return err;
+    };
 
     while (!mock.stop.load(.seq_cst) and !mock.drop_ws.load(.seq_cst)) {
-        if (mock.wake_requested.load(.seq_cst)) {
-            try ws.writeMessage("{\"op\":11}", .text);
-            return;
-        }
+        if (mock.wake_requested.load(.seq_cst)) return;
         const message = ws.readSmallMessage() catch |err| {
-            if (mock.stop.load(.seq_cst) or mock.drop_ws.load(.seq_cst) or connectionEnded(err)) return;
+            if (websocketDone(mock, err)) return;
             return err;
         };
-        if (mock.wake_requested.load(.seq_cst)) {
-            try ws.writeMessage("{\"op\":11}", .text);
-            return;
-        }
+        if (mock.wake_requested.load(.seq_cst)) return;
         if (message.opcode != .text) continue;
-        try handleGatewayPayload(mock, ws, message.data);
+        handleGatewayPayload(mock, ws, message.data) catch |err| {
+            if (websocketDone(mock, err)) return;
+            return err;
+        };
     }
 }
 
@@ -368,7 +377,7 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
 
     switch (parsed.value.op) {
         1 => {
-            try ws.writeMessage("{\"op\":11}", .text);
+            try mock.writeWs(ws, "{\"op\":11}", .text);
         },
         2 => {
             mock.identified.store(true, .seq_cst);
@@ -376,7 +385,7 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
                 \\{{"op":0,"s":{d},"t":"READY","d":{{"version":1,"session_id":"{s}","user":{{"id":"bot","username":"e2e"}},"shard":[0,1]}}}}
             , .{ mock.nextSeq(), mock.session_id });
             defer mock.allocator.free(ready);
-            try ws.writeMessage(ready, .text);
+            try mock.writeWs(ws, ready, .text);
         },
         6 => {
             mock.resumed.store(true, .seq_cst);
@@ -393,7 +402,7 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
                     }
                 }
             }
-            try ws.writeMessage("{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}", .text);
+            try mock.writeWs(ws, "{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}", .text);
         },
         else => {},
     }
