@@ -10,18 +10,28 @@ pub const std_options: std.Options = .{
 };
 
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    observe.bind(io, &.{});
-    defer {
-        observe.reportDropped() catch {};
-        observe.unbind();
-    }
+    observe.bind(init.io, &.{});
 
-    var loaded = config.load(io, init.gpa, init.environ_map) catch |err| {
+    var loaded: ?config.Loaded = null;
+    const run_result = run(init, &loaded);
+    const shutdown_result = observe.shutdown();
+    if (loaded) |*value| value.deinit();
+
+    if (run_result) |_| {
+        try shutdown_result;
+    } else |err| {
+        try shutdown_result;
+        return err;
+    }
+}
+
+fn run(init: std.process.Init, loaded_out: *?config.Loaded) !void {
+    const io = init.io;
+    loaded_out.* = config.load(io, init.gpa, init.environ_map) catch |err| {
         try observe.logError("startup failed", err);
         return err;
     };
-    defer loaded.deinit();
+    const loaded = &loaded_out.*.?;
     observe.bind(io, &.{
         loaded.secrets.app_secret,
         loaded.secrets.deepseek_api_key,
@@ -77,4 +87,44 @@ test {
     _ = @import("runtime/thinking.zig");
     _ = @import("trpg/decide.zig");
     _ = @import("trpg/tools.zig");
+}
+
+test "App.init failure shutdown reports drops before freeing bound secrets" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const secret = try arena.allocator().dupe(u8, "super-secret-value");
+
+    observe.bind(io, &.{secret});
+    observe.startCapture(std.testing.allocator);
+    defer observe.stopCapture();
+    observe.resetDropped();
+    observe.failWrites(true);
+    defer observe.failWrites(false);
+
+    observe.logFn(.warn, .qq_api_gateway, "token {s}", .{secret});
+    try std.testing.expectEqual(@as(u64, 1), observe.droppedCount());
+
+    observe.failWrites(false);
+    try observe.shutdown();
+    arena.deinit();
+
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "\"event\":\"dropped log lines: 1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "super-secret-value") == null);
+    try std.testing.expectEqual(@as(u64, 0), observe.droppedCount());
+}
+
+test "shutdown returns a failed dropped-line report" {
+    const io = std.testing.io;
+    observe.bind(io, &.{});
+    observe.startCapture(std.testing.allocator);
+    defer observe.stopCapture();
+    observe.resetDropped();
+    observe.failWrites(true);
+    defer observe.failWrites(false);
+
+    observe.logFn(.info, .qq_api_gateway, "hello", .{});
+    try std.testing.expectEqual(@as(u64, 1), observe.droppedCount());
+    try std.testing.expectError(error.WriteFailed, observe.shutdown());
+    try std.testing.expectEqual(@as(u64, 1), observe.droppedCount());
+    observe.resetDropped();
 }

@@ -96,6 +96,12 @@ pub fn reportDropped() !void {
     try logError(event, error.WriteFailed);
 }
 
+pub fn shutdown() !void {
+    const report = reportDropped();
+    unbind();
+    try report;
+}
+
 pub fn logInbound(message: ports.InboundMessage, log_message_bodies: bool) !void {
     try emitInbound(message, log_message_bodies);
 }
