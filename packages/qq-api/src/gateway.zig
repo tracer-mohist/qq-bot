@@ -4,6 +4,7 @@
 //! Webhook remains a separate optional transport in webhook.zig.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const token = @import("token.zig");
 const event = @import("event.zig");
 
@@ -13,6 +14,7 @@ pub const intent_group_and_c2c: u32 = 1 << 25;
 pub const default_shard = [2]u32{ 0, 1 };
 
 pub const Handler = *const fn (ctx: ?*anyopaque, parsed: *event.ParsedEvent) void;
+pub const SkipHandler = *const fn (ctx: ?*anyopaque, seq: i64) anyerror!void;
 
 pub const Hello = struct {
     heartbeat_interval: u32,
@@ -26,6 +28,7 @@ pub const Options = struct {
     intents: u32 = intent_group_and_c2c,
     shard: [2]u32 = default_shard,
     handler: ?Handler = null,
+    skip_handler: ?SkipHandler = null,
     handler_ctx: ?*anyopaque = null,
     reconnect_backoff_ms: u32 = 1000,
 };
@@ -275,7 +278,10 @@ pub const Gateway = struct {
     }
 
     fn handleDispatch(self: *Gateway, raw: []const u8, parsed: event.ParsedPayload) !void {
-        const type_name = parsed.payload.t orelse return error.MissingEventType;
+        const type_name = parsed.payload.t orelse {
+            try self.skipUndecodableDispatch(parsed, null, error.MissingEventType);
+            return;
+        };
         if (std.mem.eql(u8, type_name, "READY")) {
             const ready = try std.json.parseFromValueLeaky(Ready, parsed.arena.allocator(), parsed.payload.d, .{
                 .ignore_unknown_fields = true,
@@ -295,12 +301,39 @@ pub const Gateway = struct {
         }
 
         var parsed_event = event.parseEvent(self.allocator, raw) catch |err| {
-            log.warn("dispatch parse failed for {s}: {s}", .{ type_name, @errorName(err) });
-            return err;
+            try self.skipUndecodableDispatch(parsed, type_name, err);
+            return;
         };
         defer parsed_event.deinit();
         log.info("dispatch event {s}", .{type_name});
         if (self.options.handler) |handler| handler(self.options.handler_ctx, &parsed_event);
+    }
+
+    fn skipUndecodableDispatch(self: *Gateway, parsed: event.ParsedPayload, type_name: ?[]const u8, err: anyerror) !void {
+        // Zig's test runner fails a test that emits error logs, so unit and
+        // e2e coverage records the same fields at warn. The live runtime logs
+        // this per-event failure at error.
+        if (builtin.is_test) {
+            log.warn("undecodable dispatch t={s} s={?} id={s}: {s}", .{
+                type_name orelse "",
+                parsed.payload.s,
+                parsed.payload.id orelse "",
+                @errorName(err),
+            });
+        } else {
+            log.err("undecodable dispatch t={s} s={?} id={s}: {s}", .{
+                type_name orelse "",
+                parsed.payload.s,
+                parsed.payload.id orelse "",
+                @errorName(err),
+            });
+        }
+        const seq = parsed.payload.s orelse return;
+        if (self.options.skip_handler) |skip| {
+            try skip(self.options.handler_ctx, seq);
+            return;
+        }
+        self.commitSeq(seq);
     }
 };
 
@@ -726,22 +759,24 @@ test "READY stores session and sequence for later resume" {
     try std.testing.expect(gw.committed_seq == null);
 }
 
-test "malformed dispatch is returned instead of dropped" {
+test "malformed dispatch is skipped without ending the session" {
     var gw = testGateway();
     defer gw.deinit();
-    try std.testing.expectError(
-        error.MissingField,
-        gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{}}"),
-    );
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    try gw.handlePayload(null, "{\"id\":\"e-bad\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{}}");
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 2), gw.committed_seq);
+    try std.testing.expectEqual(@as(?i64, 2), gw.last_seq);
 }
 
-test "dispatch without an event type is returned instead of dropped" {
+test "dispatch without an event type does not end the session" {
     var gw = testGateway();
     defer gw.deinit();
-    try std.testing.expectError(
-        error.MissingEventType,
-        gw.handlePayload(null, "{\"op\":0,\"s\":1,\"d\":{\"id\":\"m1\"}}"),
-    );
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    try gw.handlePayload(null, "{\"id\":\"e-none\",\"op\":0,\"s\":4,\"d\":{\"id\":\"m1\"}}");
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 4), gw.committed_seq);
+    try std.testing.expectEqual(@as(?i64, 4), gw.last_seq);
 }
 
 test "reconnect opcode keeps session for resume" {

@@ -91,6 +91,14 @@ pub const Mock = struct {
         return net.wsUrl(allocator, self.port(), "/websocket");
     }
 
+    pub fn injectMalformedC2c(self: *Mock, msg_id: []const u8) !void {
+        const payload = try std.fmt.allocPrint(self.allocator,
+            \\{{"id":"evt-{s}","op":0,"s":{d},"t":"C2C_MESSAGE_CREATE","d":{{}}}}
+        , .{ msg_id, self.nextSeq() });
+        defer self.allocator.free(payload);
+        try self.sendDispatch(payload);
+    }
+
     pub fn injectC2c(self: *Mock, msg_id: []const u8, user_openid: []const u8, content: []const u8) !void {
         const payload = try std.fmt.allocPrint(self.allocator,
             \\{{"id":"evt-{s}","op":0,"s":{d},"t":"C2C_MESSAGE_CREATE","d":{{"id":"{s}","content":"{s}","author":{{"id":"{s}","user_openid":"{s}","username":"","bot":false}},"message_type":0,"message_scene":{{"source":"default","ext":["msg_idx=IDX-{s}"]}}}}}}

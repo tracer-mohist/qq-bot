@@ -425,6 +425,47 @@ fn waitCommittedSeq(io: Io, app: *qq_bot.app.App, seq: i64) !void {
     }
 }
 
+test "malformed dispatch is skipped and resume advances past it" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    try harness.serve();
+    try harness.deepseek.enqueue(.{ .json = "pong-after-bad" });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    var runner = Runner{ .app = &live.app };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    defer stopRunner(&harness, &live.app, thread);
+
+    try waitFlag(io, &harness.qq.identified);
+    try harness.qq.injectMalformedC2c("m-bad");
+    const bad_seq = harness.qq.last_dispatch_seq.load(.seq_cst);
+    try std.testing.expect(bad_seq > 0);
+    try harness.qq.injectC2c("m-good", "u-good", "hello table");
+    try waitReplies(io, &harness.qq, 1);
+    const good_seq = harness.qq.last_dispatch_seq.load(.seq_cst);
+    try std.testing.expect(good_seq > bad_seq);
+    try waitCommittedSeq(io, &live.app, good_seq);
+    try std.testing.expectEqualStrings("pong-after-bad", harness.qq.lastReplyContent().?);
+
+    harness.qq.resumed.store(false, .seq_cst);
+    harness.qq.identified.store(false, .seq_cst);
+    harness.qq.dropWebsocket();
+    try waitResume(io, &harness.qq);
+    try std.testing.expect(harness.qq.resume_session_ok.load(.seq_cst));
+    try std.testing.expect(harness.qq.resume_seq.load(.seq_cst) > bad_seq);
+    try std.testing.expectEqual(good_seq, harness.qq.resume_seq.load(.seq_cst));
+    if (runner.err) |err| return err;
+}
+
 test "reconnect after a durable commit resumes from the last committed seq" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();

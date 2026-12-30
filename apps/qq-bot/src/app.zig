@@ -261,6 +261,7 @@ pub const App = struct {
                 .intents = self.runtime.intents,
                 .shard = .{ self.runtime.shard_id, self.runtime.shard_count },
                 .handler = onGatewayEvent,
+                .skip_handler = onGatewaySkip,
                 .handler_ctx = self,
                 .reconnect_backoff_ms = self.runtime.reconnect_backoff_ms,
             },
@@ -303,6 +304,22 @@ pub const App = struct {
         self.handleAndReply(message) catch |err| {
             _ = self.containInboundError(err);
         };
+    }
+
+    fn onGatewaySkip(ctx: ?*anyopaque, seq: i64) !void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (self.gateway) |gateway| {
+            if (gateway.session_id) |sid| {
+                try replaceOwned(self.allocator, &self.gateway_session, sid);
+            }
+        }
+        const previous = self.committed_seq;
+        self.committed_seq = seq;
+        self.persistNow() catch |err| {
+            self.committed_seq = previous;
+            return self.notePersistFailure(err);
+        };
+        if (self.gateway) |gateway| gateway.commitSeq(seq);
     }
 
     fn onWebhookEvent(ctx: ?*anyopaque, parsed: *live.ParsedEvent) bool {
