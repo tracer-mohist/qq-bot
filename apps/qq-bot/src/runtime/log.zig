@@ -136,7 +136,8 @@ pub const Log = struct {
             };
             defer self.allocator.free(bytes);
             const max_seq = try maxSeqInSegment(bytes);
-            if (max_seq <= keep_after_seq) try dir.deleteFile(self.io, name);
+            if (max_seq > keep_after_seq) break;
+            try deleteSegment(self.io, dir, name);
         }
     }
 
@@ -212,6 +213,13 @@ fn parseSegmentName(name: []const u8) ?u32 {
     const number = std.fmt.parseInt(u32, digits, 10) catch return null;
     if (number == 0) return null;
     return number;
+}
+
+fn deleteSegment(io: Io, dir: Io.Dir, name: []const u8) !void {
+    try dir.deleteFile(io, name);
+    const dir_file = try dir.openFile(io, ".", .{ .allow_directory = true });
+    defer dir_file.close(io);
+    try dir_file.sync(io);
 }
 
 fn maxSeqInSegment(bytes: []const u8) Error!u64 {
@@ -429,6 +437,41 @@ test "compact keeps a sealed segment still needed after the retained sequence" {
     var after = Count{};
     try log.replayAfter(std.testing.allocator, 2, &after);
     try std.testing.expectEqual(@as(u32, 3), after.n);
+}
+
+test "compact deletes only a contiguous prefix before a kept segment" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    {
+        var log = try Log.open(std.testing.allocator, io, dir_path, 1);
+        defer log.deinit();
+        _ = try log.append("event", "a");
+        _ = try log.append("event", "b");
+        _ = try log.append("event", "c");
+        _ = try log.append("event", "d");
+        try std.testing.expectEqual(@as(u32, 4), log.segment);
+        const empty = try segmentPath(std.testing.allocator, dir_path, 3);
+        defer std.testing.allocator.free(empty);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = empty, .data = "" });
+        try log.compactSealed(1);
+        const first = try segmentPath(std.testing.allocator, dir_path, 1);
+        defer std.testing.allocator.free(first);
+        const second = try segmentPath(std.testing.allocator, dir_path, 2);
+        defer std.testing.allocator.free(second);
+        const fourth = try segmentPath(std.testing.allocator, dir_path, 4);
+        defer std.testing.allocator.free(fourth);
+        try std.testing.expect(!try fileExists(io, first));
+        try std.testing.expect(try fileExists(io, second));
+        try std.testing.expect(try fileExists(io, empty));
+        try std.testing.expect(try fileExists(io, fourth));
+    }
+    var log = try Log.open(std.testing.allocator, io, dir_path, 1);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u32, 4), log.segment);
+    try std.testing.expectEqual(@as(u64, 5), log.next_seq);
 }
 
 test "missing sealed segment after a remaining segment fails closed" {
