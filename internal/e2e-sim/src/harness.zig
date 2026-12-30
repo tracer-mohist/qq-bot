@@ -407,3 +407,106 @@ test "parsed qq-api C2C fixture still maps onto the real inbound type" {
     try std.testing.expect(message.kind == .c2c);
     try std.testing.expectEqualStrings("USEROPENID", message.user_openid);
 }
+
+fn waitResume(io: Io, mock: *qq_mock.Mock) !void {
+    var spins: usize = 0;
+    while (!mock.resumed.load(.seq_cst)) {
+        if (spins > 400) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+        spins += 1;
+    }
+}
+
+fn waitCommittedSeq(io: Io, app: *qq_bot.app.App, seq: i64) !void {
+    var spins: usize = 0;
+    while (app.committed_seq != seq) {
+        if (spins > 400) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+        spins += 1;
+    }
+}
+
+test "reconnect after a durable commit resumes from the last committed seq" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    try harness.serve();
+    try harness.deepseek.enqueue(.{ .json = "pong-from-mock" });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    var runner = Runner{ .app = &live.app };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    defer stopRunner(&harness, &live.app, thread);
+
+    try waitFlag(io, &harness.qq.identified);
+    try harness.qq.injectC2c("m-resume", "u-resume", "hello table");
+    try waitReplies(io, &harness.qq, 1);
+    const committed = harness.qq.last_dispatch_seq.load(.seq_cst);
+    try std.testing.expect(committed > 0);
+    try waitCommittedSeq(io, &live.app, committed);
+
+    harness.qq.resumed.store(false, .seq_cst);
+    harness.qq.identified.store(false, .seq_cst);
+    harness.qq.dropWebsocket();
+    try waitResume(io, &harness.qq);
+    try std.testing.expect(harness.qq.resume_session_ok.load(.seq_cst));
+    try std.testing.expectEqual(committed, harness.qq.resume_seq.load(.seq_cst));
+    if (runner.err) |err| return err;
+}
+
+test "restart restores the committed watermark and resumes" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    try harness.serve();
+    try harness.deepseek.enqueue(.{ .json = "pong-from-mock" });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var committed: i64 = 0;
+    {
+        var live = try LiveApp.init(&harness, dir_path);
+        defer live.deinit();
+        var runner = Runner{ .app = &live.app };
+        const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+        defer stopRunner(&harness, &live.app, thread);
+
+        try waitFlag(io, &harness.qq.identified);
+        try harness.qq.injectC2c("m-restart-resume", "u-restart-resume", "hello table");
+        try waitReplies(io, &harness.qq, 1);
+        committed = harness.qq.last_dispatch_seq.load(.seq_cst);
+        try waitCommittedSeq(io, &live.app, committed);
+        if (runner.err) |err| return err;
+    }
+
+    harness.qq.resumed.store(false, .seq_cst);
+    harness.qq.identified.store(false, .seq_cst);
+    harness.qq.resume_seq.store(-1, .seq_cst);
+    harness.qq.resume_session_ok.store(false, .seq_cst);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    try std.testing.expectEqual(@as(?i64, committed), live.app.committed_seq);
+    try std.testing.expectEqualStrings("e2e-session", live.app.gateway_session);
+    var runner = Runner{ .app = &live.app };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    defer stopRunner(&harness, &live.app, thread);
+
+    try waitResume(io, &harness.qq);
+    try std.testing.expect(harness.qq.resume_session_ok.load(.seq_cst));
+    try std.testing.expectEqual(committed, harness.qq.resume_seq.load(.seq_cst));
+    if (runner.err) |err| return err;
+}
