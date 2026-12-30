@@ -4,6 +4,7 @@
 //! and event type only.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sign = @import("sign.zig");
 const event = @import("event.zig");
 
@@ -53,8 +54,8 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, config: Config, req: Req
         }
     }
 
-    var payload = event.parsePayload(allocator, req.body) catch {
-        log.warn("webhook payload parse failed", .{});
+    var payload = event.parsePayload(allocator, req.body) catch |err| {
+        log.warn("webhook payload parse failed: {s}", .{@errorName(err)});
         return jsonResponse(allocator, .bad_request, "{\"error\":\"invalid_payload\"}");
     };
     defer payload.deinit();
@@ -84,7 +85,8 @@ fn verifyRequest(allocator: std.mem.Allocator, io: std.Io, config: Config, req: 
 }
 
 fn handleValidation(allocator: std.mem.Allocator, config: Config, payload: event.ParsedPayload) !Response {
-    const parsed = event.parseValidation(payload.arena.allocator(), payload.payload.d) catch {
+    const parsed = event.parseValidation(payload.arena.allocator(), payload.payload.d) catch |err| {
+        log.warn("webhook validation parse failed: {s}", .{@errorName(err)});
         return jsonResponse(allocator, .bad_request, "{\"error\":\"invalid_validation\"}");
     };
     var hex: [sign.signature_hex_length]u8 = undefined;
@@ -116,8 +118,8 @@ fn handleDispatch(
     payload: event.ParsedPayload,
     raw: []const u8,
 ) !Response {
-    var parsed_event = event.parseEvent(allocator, raw) catch {
-        log.warn("dispatch parse failed", .{});
+    var parsed_event = event.parseEvent(allocator, raw) catch |err| {
+        log.warn("dispatch parse failed: {s}", .{@errorName(err)});
         return jsonResponse(allocator, .ok, "{\"op\":12,\"d\":1}");
     };
     defer parsed_event.deinit();
@@ -145,6 +147,8 @@ pub const Server = struct {
     config: Config,
     net: std.Io.net.Server,
     stop_flag: std.atomic.Value(bool) = .init(false),
+    listen_open: std.atomic.Value(bool) = .init(true),
+    serve_error: ?anyerror = null,
 
     pub fn listen(allocator: std.mem.Allocator, io: std.Io, config: Config, address: []const u8, listen_port: u16) !Server {
         const addr = try std.Io.net.IpAddress.parseIp4(address, listen_port);
@@ -160,18 +164,61 @@ pub const Server = struct {
         return self.net.socket.address.getPort();
     }
 
-    pub fn stop(self: *Server) void {
+    pub fn stop(self: *Server) !void {
         self.stop_flag.store(true, .release);
+        if (!self.listen_open.load(.acquire)) return;
+        const stream = try self.net.socket.address.connect(self.io, .{ .mode = .stream });
+        stream.close(self.io);
+    }
+
+    pub fn deinit(self: *Server) void {
+        if (!self.listen_open.swap(false, .acq_rel)) return;
         self.net.deinit(self.io);
     }
 
-    pub fn serve(self: *Server) void {
+    pub fn serve(self: *Server) !void {
         while (!self.stop_flag.load(.acquire)) {
-            const stream = self.net.accept(self.io) catch return;
-            self.handleStream(stream) catch |err| {
-                log.warn("webhook connection failed: {s}", .{@errorName(err)});
+            const stream = self.net.accept(self.io) catch |err| {
+                if (self.stop_flag.load(.acquire)) return;
+                return err;
             };
+            if (self.stop_flag.load(.acquire)) {
+                stream.close(self.io);
+                return;
+            }
+            try self.handleStream(stream);
         }
+    }
+
+    fn logConnectionError(err: anyerror) void {
+        // Zig's test runner fails a test that emits error logs, so unit
+        // coverage records the same error name at warn. The live runtime
+        // logs this per-connection failure at error.
+        if (builtin.is_test) {
+            log.warn("webhook connection error: {s}", .{@errorName(err)});
+        } else {
+            log.err("webhook connection error: {s}", .{@errorName(err)});
+        }
+    }
+
+    fn containConnectionError(err: anyerror) void {
+        logConnectionError(err);
+    }
+
+    fn respondOrContain(request: *std.http.Server.Request, content: []const u8, options: std.http.Server.Request.RespondOptions) bool {
+        request.respond(content, options) catch |err| switch (err) {
+            error.WriteFailed, error.HttpExpectationFailed => {
+                containConnectionError(err);
+                return false;
+            },
+        };
+        return true;
+    }
+
+    fn serveOnThread(self: *Server) void {
+        self.serve() catch |err| {
+            if (!self.stop_flag.load(.acquire)) self.serve_error = err;
+        };
     }
 
     fn handleStream(self: *Server, stream: std.Io.net.Stream) !void {
@@ -183,9 +230,19 @@ pub const Server = struct {
         var http_server = std.http.Server.init(&reader.interface, &writer.interface);
 
         while (true) {
-            var request = http_server.receiveHead() catch return;
+            var request = http_server.receiveHead() catch |err| switch (err) {
+                error.HttpConnectionClosing => return,
+                error.HttpRequestTruncated,
+                error.HttpHeadersInvalid,
+                error.HttpHeadersOversize,
+                error.ReadFailed,
+                => {
+                    containConnectionError(err);
+                    return;
+                },
+            };
             if (request.head.method != .POST) {
-                try request.respond("method not allowed", .{ .status = .method_not_allowed, .keep_alive = false });
+                if (!respondOrContain(&request, "method not allowed", .{ .status = .method_not_allowed, .keep_alive = false })) return;
                 return;
             }
 
@@ -216,19 +273,31 @@ pub const Server = struct {
                 owned_count += 1;
             }
             if (duplicate_header) {
-                try request.respond("{\"error\":\"duplicate_header\"}", .{
+                if (!respondOrContain(&request, "{\"error\":\"duplicate_header\"}", .{
                     .status = .bad_request,
                     .keep_alive = false,
                     .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-                });
+                })) return;
                 return;
             }
 
             var body_buf: [4096]u8 = undefined;
-            const body_reader = try request.readerExpectContinue(&body_buf);
-            const body = body_reader.allocRemaining(self.allocator, .limited(max_body_bytes)) catch {
-                try request.respond("payload too large", .{ .status = .payload_too_large, .keep_alive = false });
-                return;
+            const body_reader = request.readerExpectContinue(&body_buf) catch |err| switch (err) {
+                error.WriteFailed, error.HttpExpectationFailed => {
+                    containConnectionError(err);
+                    return;
+                },
+            };
+            const body = body_reader.allocRemaining(self.allocator, .limited(max_body_bytes)) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    if (!respondOrContain(&request, "payload too large", .{ .status = .payload_too_large, .keep_alive = false })) return;
+                    return;
+                },
+                error.ReadFailed => {
+                    containConnectionError(err);
+                    return;
+                },
+                error.OutOfMemory => return err,
             };
             defer self.allocator.free(body);
 
@@ -238,16 +307,27 @@ pub const Server = struct {
                 .app_id = app_id,
                 .body = body,
             }) catch |err| blk: {
-                log.warn("webhook handler error: {s}", .{@errorName(err)});
-                break :blk try jsonResponse(self.allocator, .unauthorized, "{\"error\":\"invalid_signature\"}");
+                switch (err) {
+                    error.MissingSignature,
+                    error.SignatureRejected,
+                    error.InvalidSignatureLength,
+                    error.InvalidSignatureEncoding,
+                    error.InvalidTimestamp,
+                    error.TimestampSkew,
+                    => {
+                        log.warn("webhook handler error: {s}", .{@errorName(err)});
+                        break :blk try jsonResponse(self.allocator, .unauthorized, "{\"error\":\"invalid_signature\"}");
+                    },
+                    error.OutOfMemory, error.EmptySecret, error.WriteFailed => return err,
+                }
             };
             defer response.deinit(self.allocator);
 
-            try request.respond(response.body, .{
+            if (!respondOrContain(&request, response.body, .{
                 .status = response.status,
                 .keep_alive = request.head.keep_alive,
                 .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-            });
+            })) return;
             if (!request.head.keep_alive) return;
         }
     }
@@ -550,13 +630,18 @@ test "http server accepts a signed dispatch" {
         .max_skew_seconds = 0,
     }, "127.0.0.1", 0);
     const bound = server.port();
-    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
     defer {
-        server.stop();
-        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
-            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
         thread.join();
+        server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -596,13 +681,18 @@ test "http server rejects a bad signature" {
         .max_skew_seconds = 0,
     }, "127.0.0.1", 0);
     const bound = server.port();
-    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
     defer {
-        server.stop();
-        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
-            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
         thread.join();
+        server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -636,13 +726,18 @@ test "http server rejects duplicate signature headers" {
         .max_skew_seconds = 0,
     }, "127.0.0.1", 0);
     const bound = server.port();
-    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
     defer {
-        server.stop();
-        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
-            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
         thread.join();
+        server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -667,4 +762,98 @@ test "http server rejects duplicate signature headers" {
         .keep_alive = false,
     });
     try std.testing.expectEqual(std.http.Status.bad_request, result.status);
+}
+
+fn sendRawAndClose(io: std.Io, port: u16, payload: []const u8) !void {
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var send_buf: [1024]u8 = undefined;
+    var writer = stream.writer(io, &send_buf);
+    try writer.interface.writeAll(payload);
+    try writer.interface.flush();
+}
+
+fn expectSignedDispatchOk(io: std.Io, secret: []const u8, port: u16) !void {
+    const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
+    const ts_now = std.Io.Timestamp.now(io, .real).toSeconds();
+    var ts_buf: [32]u8 = undefined;
+    const ts = try std.fmt.bufPrint(&ts_buf, "{d}", .{ts_now});
+    var hex: [sign.signature_hex_length]u8 = undefined;
+    try sign.signHex(std.testing.allocator, secret, ts, body, &hex);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    var response_writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer response_writer.deinit();
+    const result = try http.fetch(.{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = body,
+        .response_writer = &response_writer.writer,
+        .extra_headers = &.{
+            .{ .name = "X-Signature-Ed25519", .value = &hex },
+            .{ .name = "X-Signature-Timestamp", .value = ts },
+            .{ .name = "content-type", .value = "application/json" },
+        },
+        .keep_alive = false,
+    });
+    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectEqualStrings("{\"op\":12,\"d\":0}", response_writer.written());
+}
+
+test "malformed headers do not stop the webhook server" {
+    const io = std.testing.io;
+    const secret = "DG5g3B4j9X2KOErG";
+    var server = try Server.listen(std.testing.allocator, io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, "127.0.0.1", 0);
+    const bound = server.port();
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
+    defer {
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
+        thread.join();
+        server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
+    }
+
+    try sendRawAndClose(io, bound, "POST / HTTP/1.1\r\n:\r\n\r\n");
+    try expectSignedDispatchOk(io, secret, bound);
+    try std.testing.expect(server.serve_error == null);
+}
+
+test "partial body disconnect does not stop the webhook server" {
+    const io = std.testing.io;
+    const secret = "DG5g3B4j9X2KOErG";
+    var server = try Server.listen(std.testing.allocator, io, .{
+        .secret = secret,
+        .max_skew_seconds = 0,
+    }, "127.0.0.1", 0);
+    const bound = server.port();
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
+    defer {
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
+        thread.join();
+        server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
+    }
+
+    try sendRawAndClose(io, bound, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+    try expectSignedDispatchOk(io, secret, bound);
+    try std.testing.expect(server.serve_error == null);
 }

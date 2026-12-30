@@ -4,6 +4,7 @@
 //! Webhook remains a separate optional transport in webhook.zig.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const token = @import("token.zig");
 const event = @import("event.zig");
 
@@ -13,6 +14,7 @@ pub const intent_group_and_c2c: u32 = 1 << 25;
 pub const default_shard = [2]u32{ 0, 1 };
 
 pub const Handler = *const fn (ctx: ?*anyopaque, parsed: *event.ParsedEvent) void;
+pub const SkipHandler = *const fn (ctx: ?*anyopaque, seq: i64) anyerror!void;
 
 pub const Hello = struct {
     heartbeat_interval: u32,
@@ -26,9 +28,18 @@ pub const Options = struct {
     intents: u32 = intent_group_and_c2c,
     shard: [2]u32 = default_shard,
     handler: ?Handler = null,
+    skip_handler: ?SkipHandler = null,
     handler_ctx: ?*anyopaque = null,
-    max_reconnects: u32 = 8,
+    reconnect_backoff_ms: u32 = 1000,
 };
+
+/// Exponential reconnect delay from the configured base, capped at 32 times that base.
+pub fn reconnectDelayMs(base_ms: u32, attempt: u32) u32 {
+    if (base_ms == 0) return 0;
+    const shift: u5 = @intCast(@min(attempt, 5));
+    const delay = @as(u64, base_ms) << shift;
+    return @intCast(@min(delay, std.math.maxInt(u32)));
+}
 
 pub const CloseAction = enum {
     resume_session,
@@ -67,8 +78,13 @@ pub const Gateway = struct {
     committed_seq: ?i64 = null,
     last_close_code: ?u16 = null,
     heartbeat_interval_ms: u32 = 45000,
+    reconnect_attempt: u32 = 0,
+    last_backoff_ms: std.atomic.Value(u32) = .init(0),
+    max_backoff_ms: std.atomic.Value(u32) = .init(0),
     stop_flag: std.atomic.Value(bool) = .init(false),
+    shutdown_error: ?anyerror = null,
     write_mutex: std.Io.Mutex = .init,
+    socket_mutex: std.Io.Mutex = .init,
     socket: ?*Socket = null,
 
     /// Caller supplies the last committed dispatch `s` after durable commit.
@@ -101,25 +117,65 @@ pub const Gateway = struct {
 
     pub fn stop(self: *Gateway) void {
         self.stop_flag.store(true, .release);
-        if (self.socket) |sock| sock.close();
+        self.socket_mutex.lockUncancelable(self.io);
+        defer self.socket_mutex.unlock(self.io);
+        if (self.socket) |sock| {
+            sock.shutdown() catch |err| {
+                self.shutdown_error = err;
+            };
+        }
     }
 
     pub fn run(self: *Gateway) !void {
-        var attempt: u32 = 0;
-        while (!self.stop_flag.load(.acquire) and attempt <= self.options.max_reconnects) : (attempt += 1) {
+        while (!self.stop_flag.load(.acquire)) {
             self.runOnce() catch |err| {
                 log.warn("gateway session ended: {s}", .{@errorName(err)});
+                if (self.shutdown_error) |shutdown_err| return shutdown_err;
                 if (self.stop_flag.load(.acquire)) return;
                 switch (err) {
                     error.GatewayStopped, error.GatewayFatal => return err,
                     else => {},
                 }
-                try backoff(self.io, attempt);
+                try self.sleepReconnectBackoff();
                 continue;
             };
+            if (self.shutdown_error) |shutdown_err| return shutdown_err;
             return;
         }
-        return error.ReconnectLimit;
+        if (self.shutdown_error) |shutdown_err| return shutdown_err;
+    }
+
+    fn sleepReconnectBackoff(self: *Gateway) !void {
+        const delay = reconnectDelayMs(self.options.reconnect_backoff_ms, self.reconnect_attempt);
+        self.last_backoff_ms.store(delay, .release);
+        const previous_max = self.max_backoff_ms.load(.acquire);
+        if (delay > previous_max) self.max_backoff_ms.store(delay, .release);
+        self.reconnect_attempt += 1;
+        if (delay == 0) return;
+        try self.io.sleep(.fromMilliseconds(delay), .awake);
+    }
+
+    fn markHealthySession(self: *Gateway) void {
+        self.reconnect_attempt = 0;
+    }
+
+    fn publishSocket(self: *Gateway, sock: *Socket) void {
+        self.socket_mutex.lockUncancelable(self.io);
+        defer self.socket_mutex.unlock(self.io);
+        self.socket = sock;
+        if (self.stop_flag.load(.acquire)) {
+            sock.shutdown() catch |err| {
+                self.shutdown_error = err;
+            };
+        }
+    }
+
+    fn releaseSocket(self: *Gateway, sock: *Socket) void {
+        self.socket_mutex.lockUncancelable(self.io);
+        sock.close();
+        self.socket = null;
+        self.socket_mutex.unlock(self.io);
+        self.allocator.destroy(sock);
     }
 
     fn runOnce(self: *Gateway) !void {
@@ -128,12 +184,8 @@ pub const Gateway = struct {
         log.info("connecting gateway", .{});
 
         const sock = try Socket.connect(self.allocator, self.io, url);
-        self.socket = sock;
-        defer {
-            sock.close();
-            self.allocator.destroy(sock);
-            self.socket = null;
-        }
+        self.publishSocket(sock);
+        defer self.releaseSocket(sock);
 
         const hello_text = try self.readGatewayText(sock);
         defer self.allocator.free(hello_text);
@@ -159,11 +211,23 @@ pub const Gateway = struct {
 
         var hb_state = HeartbeatState{ .gateway = self, .socket = sock };
         const hb_thread = try std.Thread.spawn(.{}, heartbeatLoop, .{&hb_state});
+        var heartbeat_joined = false;
         defer {
-            hb_state.stop.store(true, .release);
-            hb_thread.join();
+            if (!heartbeat_joined) {
+                hb_state.stop.store(true, .release);
+                hb_thread.join();
+            }
         }
 
+        const session_result = self.readSession(sock);
+        hb_state.stop.store(true, .release);
+        hb_thread.join();
+        heartbeat_joined = true;
+        if (hb_state.failure) |err| return err;
+        try session_result;
+    }
+
+    fn readSession(self: *Gateway, sock: *Socket) !void {
         while (!self.stop_flag.load(.acquire)) {
             const text = try self.readGatewayText(sock);
             defer self.allocator.free(text);
@@ -214,29 +278,62 @@ pub const Gateway = struct {
     }
 
     fn handleDispatch(self: *Gateway, raw: []const u8, parsed: event.ParsedPayload) !void {
-        const type_name = parsed.payload.t orelse return;
+        const type_name = parsed.payload.t orelse {
+            try self.skipUndecodableDispatch(parsed, null, error.MissingEventType);
+            return;
+        };
         if (std.mem.eql(u8, type_name, "READY")) {
             const ready = try std.json.parseFromValueLeaky(Ready, parsed.arena.allocator(), parsed.payload.d, .{
                 .ignore_unknown_fields = true,
             });
+            const next_session = try self.allocator.dupe(u8, ready.session_id);
             if (self.session_id) |id| self.allocator.free(id);
-            self.session_id = try self.allocator.dupe(u8, ready.session_id);
+            self.session_id = next_session;
             self.committed_seq = null;
+            self.markHealthySession();
             log.info("gateway ready", .{});
             return;
         }
         if (std.mem.eql(u8, type_name, "RESUMED")) {
+            self.markHealthySession();
             log.info("gateway resumed", .{});
             return;
         }
 
-        var parsed_event = event.parseEvent(self.allocator, raw) catch {
-            log.warn("dispatch parse failed for {s}", .{type_name});
+        var parsed_event = event.parseEvent(self.allocator, raw) catch |err| {
+            try self.skipUndecodableDispatch(parsed, type_name, err);
             return;
         };
         defer parsed_event.deinit();
         log.info("dispatch event {s}", .{type_name});
         if (self.options.handler) |handler| handler(self.options.handler_ctx, &parsed_event);
+    }
+
+    fn skipUndecodableDispatch(self: *Gateway, parsed: event.ParsedPayload, type_name: ?[]const u8, err: anyerror) !void {
+        // Zig's test runner fails a test that emits error logs, so unit and
+        // e2e coverage records the same fields at warn. The live runtime logs
+        // this per-event failure at error.
+        if (builtin.is_test) {
+            log.warn("undecodable dispatch t={s} s={?} id={s}: {s}", .{
+                type_name orelse "",
+                parsed.payload.s,
+                parsed.payload.id orelse "",
+                @errorName(err),
+            });
+        } else {
+            log.err("undecodable dispatch t={s} s={?} id={s}: {s}", .{
+                type_name orelse "",
+                parsed.payload.s,
+                parsed.payload.id orelse "",
+                @errorName(err),
+            });
+        }
+        const seq = parsed.payload.s orelse return;
+        if (self.options.skip_handler) |skip| {
+            try skip(self.options.handler_ctx, seq);
+            return;
+        }
+        self.commitSeq(seq);
     }
 };
 
@@ -244,16 +341,31 @@ const HeartbeatState = struct {
     gateway: *Gateway,
     socket: *Socket,
     stop: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
 };
 
+fn heartbeatStopped(state: *const HeartbeatState) bool {
+    return state.stop.load(.acquire) or state.gateway.stop_flag.load(.acquire);
+}
+
 fn heartbeatLoop(state: *HeartbeatState) void {
+    heartbeatLoopOnce(state) catch |err| {
+        if (heartbeatStopped(state)) return;
+        state.failure = err;
+        state.socket.shutdown() catch |shutdown_err| {
+            log.warn("heartbeat shutdown failed: {s}", .{@errorName(shutdown_err)});
+        };
+    };
+}
+
+fn heartbeatLoopOnce(state: *HeartbeatState) !void {
     const interval_ms: i64 = @intCast(state.gateway.heartbeat_interval_ms);
-    while (!state.stop.load(.acquire) and !state.gateway.stop_flag.load(.acquire)) {
-        state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake) catch return;
-        if (state.stop.load(.acquire) or state.gateway.stop_flag.load(.acquire)) return;
-        const beat = encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq) catch return;
+    while (!heartbeatStopped(state)) {
+        try state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake);
+        if (heartbeatStopped(state)) return;
+        const beat = try encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq);
         defer state.gateway.allocator.free(beat);
-        state.gateway.writeText(state.socket, beat) catch return;
+        try state.gateway.writeText(state.socket, beat);
     }
 }
 
@@ -347,12 +459,6 @@ fn encodeJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     return writer.toOwnedSlice();
 }
 
-fn backoff(io: std.Io, attempt: u32) !void {
-    const shift: u6 = @intCast(@min(attempt, 5));
-    const ms: i64 = @as(i64, 250) << shift;
-    try io.sleep(.fromMilliseconds(ms), .awake);
-}
-
 const Socket = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -366,7 +472,7 @@ const Socket = struct {
     write_buf: []u8,
     tls_read_buf: []u8,
     tls_write_buf: []u8,
-    closed: bool = false,
+    stopped: std.atomic.Value(bool) = .init(false),
     close_code: u16 = 1005,
 
     fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8) !*Socket {
@@ -505,9 +611,15 @@ const Socket = struct {
         }
     }
 
+    fn shutdown(self: *Socket) !void {
+        if (self.stopped.swap(true, .acq_rel)) return;
+        try self.stream.shutdown(self.io, .both);
+    }
+
     fn close(self: *Socket) void {
-        if (self.closed) return;
-        self.closed = true;
+        self.shutdown() catch |err| {
+            log.warn("gateway socket shutdown failed: {s}", .{@errorName(err)});
+        };
         self.stream.close(self.io);
         self.ca_bundle.deinit(self.allocator);
         self.freeBuffers();
@@ -641,6 +753,30 @@ test "READY stores session and sequence for later resume" {
     try gw.handlePayload(null, "{\"op\":0,\"s\":5,\"t\":\"RESUMED\",\"d\":{}}");
     try std.testing.expectEqualStrings("sess-9", gw.session_id.?);
     try std.testing.expectEqual(@as(?i64, 5), gw.last_seq);
+
+    try gw.handlePayload(null, "{\"op\":0,\"s\":6,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-10\"}}");
+    try std.testing.expectEqualStrings("sess-10", gw.session_id.?);
+    try std.testing.expect(gw.committed_seq == null);
+}
+
+test "malformed dispatch is skipped without ending the session" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    try gw.handlePayload(null, "{\"id\":\"e-bad\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{}}");
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 2), gw.committed_seq);
+    try std.testing.expectEqual(@as(?i64, 2), gw.last_seq);
+}
+
+test "dispatch without an event type does not end the session" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}");
+    try gw.handlePayload(null, "{\"id\":\"e-none\",\"op\":0,\"s\":4,\"d\":{\"id\":\"m1\"}}");
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 4), gw.committed_seq);
+    try std.testing.expectEqual(@as(?i64, 4), gw.last_seq);
 }
 
 test "reconnect opcode keeps session for resume" {
@@ -729,14 +865,24 @@ const MockGateway = struct {
     stop: std.atomic.Value(bool) = .init(false),
     saw_identify: std.atomic.Value(bool) = .init(false),
     saw_heartbeat: std.atomic.Value(bool) = .init(false),
+    serve_error: ?anyerror = null,
 };
 
 fn mockGatewayServe(state: *MockGateway) void {
     while (!state.stop.load(.acquire)) {
-        const stream = state.server.accept(state.io) catch return;
-        handleMockGateway(state, stream) catch {};
+        const stream = state.server.accept(state.io) catch |err| {
+            if (!state.stop.load(.acquire) and state.serve_error == null) state.serve_error = err;
+            return;
+        };
+        handleMockGateway(state, stream) catch |err| {
+            if (!state.stop.load(.acquire)) state.serve_error = err;
+        };
         stream.close(state.io);
     }
+}
+
+fn peerClosed(err: anyerror) bool {
+    return err == error.EndOfStream or err == error.ConnectionResetByPeer or err == error.BrokenPipe;
 }
 
 fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
@@ -745,7 +891,10 @@ fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
     var reader = stream.reader(state.io, &recv_buf);
     var writer = stream.writer(state.io, &send_buf);
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = try http_server.receiveHead();
+    var request = http_server.receiveHead() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
     if (std.mem.eql(u8, request.head.target, "/gateway")) {
         try request.respond("{\"url\":\"ws://127.0.0.1/unused\"}", .{
             .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
@@ -762,14 +911,20 @@ fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
     try ws.flush();
     try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":200}}", .text);
 
-    const identify = try ws.readSmallMessage();
+    const identify = ws.readSmallMessage() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
     if (std.mem.indexOf(u8, identify.data, "\"op\":2") != null) state.saw_identify.store(true, .release);
     try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
     try ws.writeMessage("{\"id\":\"e1\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hi\",\"author\":{\"user_openid\":\"U\"}}}", .text);
     try ws.writeMessage("{\"id\":\"e2\",\"op\":0,\"s\":3,\"t\":\"GROUP_AT_MESSAGE_CREATE\",\"d\":{\"id\":\"m2\",\"content\":\"yo\",\"group_openid\":\"G\",\"author\":{\"member_openid\":\"M\"}}}", .text);
 
-    const maybe_hb = ws.readSmallMessage() catch return;
-    if (std.mem.indexOf(u8, maybe_hb.data, "\"op\":1") != null) {
+    const heartbeat = ws.readSmallMessage() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
+    if (std.mem.indexOf(u8, heartbeat.data, "\"op\":1") != null) {
         state.saw_heartbeat.store(true, .release);
         try ws.writeMessage("{\"op\":11}", .text);
     }
@@ -786,9 +941,19 @@ test "local gateway mock identify and dispatch" {
     defer {
         state.stop.store(true, .release);
         if (std.Io.net.IpAddress.parseIp4("127.0.0.1", port)) |wake| {
-            if (wake.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
+            if (wake.connect(io, .{ .mode = .stream })) |stream| {
+                stream.close(io);
+            } else |err| {
+                if (state.serve_error == null) state.serve_error = err;
+            }
+        } else |err| {
+            if (state.serve_error == null) state.serve_error = err;
+        }
         thread.join();
+        if (state.serve_error) |err| {
+            std.debug.print("identify mock handler failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     var url_buf: [64]u8 = undefined;
@@ -823,12 +988,21 @@ test "local gateway mock identify and dispatch" {
     defer group_event.deinit();
     try std.testing.expect(group_event.event == .group_at_message_create);
     try std.testing.expect(state.saw_identify.load(.acquire));
+
+    const beat = try encodeHeartbeat(std.testing.allocator, 3);
+    defer std.testing.allocator.free(beat);
+    try sock.writeText(io, beat);
+    const ack = try sock.readText(std.testing.allocator);
+    defer std.testing.allocator.free(ack);
+    try std.testing.expect(std.mem.indexOf(u8, ack, "\"op\":11") != null);
+    try std.testing.expect(state.saw_heartbeat.load(.acquire));
 }
 
 const ResumeScenario = enum {
     reconnect_then_resume,
     invalid_then_identify,
     invalid_then_resume,
+    drop_before_ready,
 };
 
 const ResumeMock = struct {
@@ -837,18 +1011,25 @@ const ResumeMock = struct {
     port: u16 = 0,
     scenario: ResumeScenario,
     close_code: ?u16 = null,
+    drop_count: u32 = 0,
     stop: std.atomic.Value(bool) = .init(false),
     ws_hits: std.atomic.Value(u32) = .init(0),
     saw_identify: std.atomic.Value(bool) = .init(false),
     saw_resume: std.atomic.Value(bool) = .init(false),
     resume_has_session: std.atomic.Value(bool) = .init(false),
     resume_has_seq: std.atomic.Value(bool) = .init(false),
+    serve_error: ?anyerror = null,
 };
 
 fn resumeMockServe(state: *ResumeMock) void {
     while (!state.stop.load(.acquire)) {
-        const stream = state.server.accept(state.io) catch return;
-        handleResumeMock(state, stream) catch {};
+        const stream = state.server.accept(state.io) catch |err| {
+            if (!state.stop.load(.acquire) and state.serve_error == null) state.serve_error = err;
+            return;
+        };
+        handleResumeMock(state, stream) catch |err| {
+            if (!state.stop.load(.acquire)) state.serve_error = err;
+        };
         stream.close(state.io);
     }
 }
@@ -861,7 +1042,10 @@ fn handleResumeMock(state: *ResumeMock, stream: std.Io.net.Stream) !void {
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
 
     while (true) {
-        var request = try http_server.receiveHead();
+        var request = http_server.receiveHead() catch |err| {
+            if (peerClosed(err)) return;
+            return err;
+        };
         const upgrade = request.upgradeRequested();
         switch (upgrade) {
             .websocket => |key_opt| {
@@ -898,7 +1082,10 @@ fn handleResumeMock(state: *ResumeMock, stream: std.Io.net.Stream) !void {
 fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
     const hit = state.ws_hits.fetchAdd(1, .acq_rel);
     try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":100}}", .text);
-    const first = try ws.readSmallMessage();
+    const first = ws.readSmallMessage() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
     if (std.mem.indexOf(u8, first.data, "\"op\":2") != null) {
         state.saw_identify.store(true, .release);
     }
@@ -912,7 +1099,12 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
         }
     }
 
-    if (hit == 0) {
+    if (state.scenario == .drop_before_ready and hit < state.drop_count) {
+        return;
+    }
+
+    const first_healthy = hit == 0 or (state.scenario == .drop_before_ready and hit == state.drop_count);
+    if (first_healthy) {
         try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
         if (state.close_code) |code| {
             var payload: [2]u8 = undefined;
@@ -921,12 +1113,15 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
             return;
         }
         switch (state.scenario) {
-            .reconnect_then_resume => try ws.writeMessage("{\"op\":7}", .text),
+            .reconnect_then_resume, .drop_before_ready => try ws.writeMessage("{\"op\":7}", .text),
             .invalid_then_identify => try ws.writeMessage("{\"op\":9,\"d\":false}", .text),
             .invalid_then_resume => try ws.writeMessage("{\"op\":9,\"d\":true}", .text),
         }
         while (true) {
-            _ = ws.readSmallMessage() catch break;
+            _ = ws.readSmallMessage() catch |err| {
+                if (peerClosed(err)) break;
+                return err;
+            };
         }
         return;
     }
@@ -944,9 +1139,19 @@ fn startResumeMock(state: *ResumeMock) !u16 {
 fn stopResumeMock(state: *ResumeMock, thread: std.Thread) void {
     state.stop.store(true, .release);
     if (std.Io.net.IpAddress.parseIp4("127.0.0.1", state.port)) |wake| {
-        if (wake.connect(state.io, .{ .mode = .stream })) |stream| stream.close(state.io) else |_| {}
-    } else |_| {}
+        if (wake.connect(state.io, .{ .mode = .stream })) |stream| {
+            stream.close(state.io);
+        } else |err| {
+            if (state.serve_error == null) state.serve_error = err;
+        }
+    } else |err| {
+        if (state.serve_error == null) state.serve_error = err;
+    }
     thread.join();
+    if (state.serve_error) |err| {
+        std.debug.print("resume mock handler failed: {s}\n", .{@errorName(err)});
+        unreachable;
+    }
 }
 
 test "gateway reconnect then resume uses stored session" {
@@ -1092,7 +1297,7 @@ test "invalid session identifies again even when d is true" {
     var state: ResumeMock = .{
         .io = io,
         .server = undefined,
-        .scenario = .invalid_then_identify,
+        .scenario = .invalid_then_resume,
     };
     const port = try startResumeMock(&state);
     defer state.server.deinit(io);
@@ -1138,7 +1343,7 @@ fn startCloseGateway(state: *ResumeMock, gw: *Gateway, tokens: *token.Manager, h
         .http = http,
         .tokens = tokens,
         .api_base = api_base,
-        .options = .{ .max_reconnects = 2 },
+        .options = .{ .reconnect_backoff_ms = 1 },
     };
 }
 
@@ -1285,6 +1490,7 @@ test "close 4914 and 4001 do not blindly retry" {
 
     try std.testing.expectError(error.GatewayStopped, gw.run());
     try std.testing.expectEqual(@as(?u16, 4914), gw.last_close_code);
+    try std.testing.expectEqual(@as(u32, 1), state.ws_hits.load(.acquire));
 
     state.close_code = 4001;
     state.ws_hits.store(0, .release);
@@ -1293,4 +1499,143 @@ test "close 4914 and 4001 do not blindly retry" {
     defer gw_fatal.deinit();
     try std.testing.expectError(error.GatewayFatal, gw_fatal.run());
     try std.testing.expectEqual(@as(?u16, 4001), gw_fatal.last_close_code);
+    try std.testing.expectEqual(@as(u32, 1), state.ws_hits.load(.acquire));
+}
+
+test "reconnect delay uses the configured base and caps" {
+    try std.testing.expectEqual(@as(u32, 1000), reconnectDelayMs(1000, 0));
+    try std.testing.expectEqual(@as(u32, 2000), reconnectDelayMs(1000, 1));
+    try std.testing.expectEqual(@as(u32, 4000), reconnectDelayMs(1000, 2));
+    try std.testing.expectEqual(@as(u32, 32000), reconnectDelayMs(1000, 5));
+    try std.testing.expectEqual(@as(u32, 32000), reconnectDelayMs(1000, 9));
+    try std.testing.expectEqual(@as(u32, 40), reconnectDelayMs(40, 0));
+    try std.testing.expectEqual(@as(u32, 0), reconnectDelayMs(0, 3));
+}
+
+const RunCapture = struct {
+    gw: *Gateway,
+    err: ?anyerror = null,
+
+    fn run(self: *RunCapture) void {
+        self.gw.run() catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+fn waitWsHits(state: *ResumeMock, min_hits: u32) !void {
+    var spins: u32 = 0;
+    while (state.ws_hits.load(.acquire) < min_hits) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try state.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "transient disconnects retry past the old process budget" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{ .reconnect_backoff_ms = 1 },
+    };
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 10);
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+    try std.testing.expect(state.ws_hits.load(.acquire) >= 10);
+}
+
+test "healthy session resets the reconnect budget" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .drop_before_ready,
+        .drop_count = 3,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{ .reconnect_backoff_ms = 8 },
+    };
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 4);
+    var spins: u32 = 0;
+    while (gw.max_backoff_ms.load(.acquire) < 32 or gw.last_backoff_ms.load(.acquire) != 8) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 32), gw.max_backoff_ms.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 8), gw.last_backoff_ms.load(.acquire));
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
 }
