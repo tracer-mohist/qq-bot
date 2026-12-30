@@ -12,6 +12,7 @@ const log = std.log.scoped(.qq_api_gateway);
 
 pub const intent_group_and_c2c: u32 = 1 << 25;
 pub const default_shard = [2]u32{ 0, 1 };
+pub const dispatch_queue_capacity: usize = 32;
 
 pub const Handler = *const fn (ctx: ?*anyopaque, parsed: *event.ParsedEvent) void;
 pub const SkipHandler = *const fn (ctx: ?*anyopaque, seq: i64) anyerror!void;
@@ -89,6 +90,7 @@ pub const Gateway = struct {
     seq_mutex: std.Io.Mutex = .init,
     socket: ?*Socket = null,
     dispatch_queue: ?*DispatchQueue = null,
+    dispatch_queue_high_water: std.atomic.Value(usize) = .init(0),
 
     /// Caller supplies the last committed dispatch `s` after durable commit.
     pub fn commitSeq(self: *Gateway, seq: i64) void {
@@ -112,6 +114,13 @@ pub const Gateway = struct {
         self.seq_mutex.lockUncancelable(self.io);
         defer self.seq_mutex.unlock(self.io);
         return self.last_seq;
+    }
+
+    fn noteDispatchQueueLen(self: *Gateway, len: usize) void {
+        var previous = self.dispatch_queue_high_water.load(.monotonic);
+        while (len > previous) {
+            previous = self.dispatch_queue_high_water.cmpxchgWeak(previous, len, .monotonic, .monotonic) orelse break;
+        }
     }
 
     fn applyClose(self: *Gateway, code: u16) !void {
@@ -440,6 +449,7 @@ const DispatchQueue = struct {
     items: std.ArrayList([]u8) = .empty,
     thread: ?std.Thread = null,
     closed: bool = false,
+    abandon: bool = false,
     joined: bool = false,
     failure: ?anyerror = null,
 
@@ -451,10 +461,31 @@ const DispatchQueue = struct {
         const owned = try self.gateway.allocator.dupe(u8, raw);
         errdefer self.gateway.allocator.free(owned);
         self.mutex.lockUncancelable(self.gateway.io);
-        defer self.mutex.unlock(self.gateway.io);
-        if (self.closed) return error.Disconnected;
-        try self.items.append(self.gateway.allocator, owned);
+        if (self.closed) {
+            self.mutex.unlock(self.gateway.io);
+            return error.Disconnected;
+        }
+        if (self.items.items.len >= dispatch_queue_capacity) {
+            self.abandon = true;
+            self.closed = true;
+            if (self.failure == null) self.failure = error.DispatchBacklog;
+            self.cond.signal(self.gateway.io);
+            self.mutex.unlock(self.gateway.io);
+            // qq-api uses scoped logs. The live runtime rewrites them into the
+            // structured operational format from the application log function.
+            log.warn("dispatch backlog capacity={d}", .{dispatch_queue_capacity});
+            self.socket.shutdown() catch |err| {
+                log.warn("dispatch backlog shutdown failed: {s}", .{@errorName(err)});
+            };
+            return error.DispatchBacklog;
+        }
+        self.items.append(self.gateway.allocator, owned) catch |err| {
+            self.mutex.unlock(self.gateway.io);
+            return err;
+        };
+        self.gateway.noteDispatchQueueLen(self.items.items.len);
         self.cond.signal(self.gateway.io);
+        self.mutex.unlock(self.gateway.io);
     }
 
     fn stopAndJoin(self: *DispatchQueue) void {
@@ -487,7 +518,7 @@ fn dispatchLoop(queue: *DispatchQueue) void {
         while (queue.items.items.len == 0 and !queue.closed) {
             queue.cond.waitUncancelable(queue.gateway.io, &queue.mutex);
         }
-        if (queue.items.items.len == 0 and queue.closed) {
+        if (queue.abandon or (queue.items.items.len == 0 and queue.closed)) {
             queue.mutex.unlock(queue.gateway.io);
             return;
         }
@@ -1163,6 +1194,7 @@ const ResumeMock = struct {
     drop_count: u32 = 0,
     ack_heartbeats: bool = true,
     send_dispatch: bool = false,
+    dispatch_burst: u32 = 0,
     heartbeat_interval_ms: u32 = 100,
     stop: std.atomic.Value(bool) = .init(false),
     ws_hits: std.atomic.Value(u32) = .init(0),
@@ -1273,7 +1305,18 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
             .invalid_then_identify => try ws.writeMessage("{\"op\":9,\"d\":false}", .text),
             .invalid_then_resume => try ws.writeMessage("{\"op\":9,\"d\":true}", .text),
             .hold => {
-                if (state.send_dispatch) {
+                if (state.dispatch_burst > 0) {
+                    var burst_index: u32 = 0;
+                    while (burst_index < state.dispatch_burst) : (burst_index += 1) {
+                        var burst_buf: [256]u8 = undefined;
+                        const burst = try std.fmt.bufPrint(&burst_buf, "{{\"id\":\"e{d}\",\"op\":0,\"s\":{d},\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{{\"id\":\"m{d}\",\"content\":\"hi\",\"author\":{{\"user_openid\":\"U\"}}}}}}", .{
+                            burst_index + 1,
+                            burst_index + 2,
+                            burst_index + 1,
+                        });
+                        try ws.writeMessage(burst, .text);
+                    }
+                } else if (state.send_dispatch) {
                     try ws.writeMessage("{\"id\":\"e1\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hi\",\"author\":{\"user_openid\":\"U\"}}}", .text);
                 }
             },
@@ -2053,6 +2096,76 @@ test "slow event handler does not cause a false heartbeat timeout" {
     }
     try std.testing.expect(handler.started.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), state.ws_hits.load(.acquire));
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+}
+
+const BurstHandler = struct {
+    io: std.Io,
+    gw: *Gateway,
+    started: std.atomic.Value(bool) = .init(false),
+
+    fn onEvent(ctx: ?*anyopaque, parsed: *event.ParsedEvent) void {
+        _ = parsed;
+        const self: *BurstHandler = @ptrCast(@alignCast(ctx.?));
+        if (!self.started.swap(true, .acq_rel)) self.gw.commitSeq(1);
+        self.io.sleep(.fromMilliseconds(250), .awake) catch {};
+    }
+};
+
+test "dispatch backlog reconnects without exceeding queue capacity" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .hold,
+        .ack_heartbeats = true,
+        .dispatch_burst = 40,
+        .heartbeat_interval_ms = 200,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = undefined;
+    var handler: BurstHandler = .{ .io = io, .gw = &gw };
+    startHoldGateway(&state, &gw, &tokens, &http, api_base, BurstHandler.onEvent, &handler);
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 2);
+    try std.testing.expect(handler.started.load(.acquire));
+    try std.testing.expectEqual(dispatch_queue_capacity, gw.dispatch_queue_high_water.load(.acquire));
+    var spins: u32 = 0;
+    while (!state.saw_resume.load(.acquire)) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(state.resume_has_session.load(.acquire));
+    try std.testing.expect(state.resume_has_seq.load(.acquire));
     gw.stop();
     run_thread.join();
     joined = true;
