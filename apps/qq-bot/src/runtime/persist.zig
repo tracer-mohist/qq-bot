@@ -152,9 +152,6 @@ pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     snapshot.outbox = try parseSection(bytes, &offset, "outbox");
     snapshot.channels = try parseSection(bytes, &offset, "channels");
     snapshot.history = try parseSection(bytes, &offset, "history");
-    if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[timers ")) {
-        _ = try parseSection(bytes, &offset, "timers");
-    }
     snapshot.intents = try parseSection(bytes, &offset, "intents");
     if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[deliberation ")) {
         snapshot.deliberation = try parseSection(bytes, &offset, "deliberation");
@@ -162,6 +159,8 @@ pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[tools ")) {
         snapshot.tools = try parseSection(bytes, &offset, "tools");
     }
+    while (offset < bytes.len and (bytes[offset] == '\n' or bytes[offset] == '\r')) offset += 1;
+    if (offset < bytes.len) return error.CorruptSnapshot;
     return snapshot;
 }
 
@@ -324,4 +323,14 @@ test "snapshot seed header is rejected" {
     const with_seed = try std.fmt.allocPrint(std.testing.allocator, "seed 1\n{s}", .{encoded});
     defer std.testing.allocator.free(with_seed);
     try std.testing.expectError(error.CorruptSnapshot, decodeSnapshot(with_seed));
+}
+
+test "snapshot timers section is rejected" {
+    const encoded = try encodeSnapshot(std.testing.allocator, .{ .sessions = "S c2c:u\n" });
+    defer std.testing.allocator.free(encoded);
+    const marker = "[intents ";
+    const at = std.mem.indexOf(u8, encoded, marker) orelse return error.TestUnexpectedResult;
+    const with_timers = try std.fmt.allocPrint(std.testing.allocator, "{s}[timers 0]\n\n{s}", .{ encoded[0..at], encoded[at..] });
+    defer std.testing.allocator.free(with_timers);
+    try std.testing.expectError(error.CorruptSnapshot, decodeSnapshot(with_timers));
 }

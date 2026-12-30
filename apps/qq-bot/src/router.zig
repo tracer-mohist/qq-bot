@@ -57,9 +57,6 @@ pub fn handle(ctx: *Context, message: ports.InboundMessage) ![]u8 {
         return dispatch(ctx, conv, message, key, text);
     }
     if (ctx.games.getByChannel(key, conv.active_game_id)) |game| {
-        if (!game.paused and pendingNarration(game)) {
-            return finishRound(ctx, conv, game);
-        }
         if (!game.paused and game.phase == .action_collection) {
             return collectAction(ctx, conv, game, message, text);
         }
@@ -269,10 +266,6 @@ fn collectAction(
         return finishRound(ctx, conv, game);
     }
     return ctx.allocator.dupe(u8, "action recorded");
-}
-
-fn pendingNarration(game: *const aggregate.Game) bool {
-    return game.committed and (game.phase == .resolution or game.phase == .narration);
 }
 
 pub fn finishGameTimeout(ctx: *Context, conv: *session_mod.Session, game: *aggregate.Game) !?[]u8 {
@@ -791,7 +784,8 @@ test "failed finishRound resumes narration without rerolling" {
     const roll = stuck.recorded_roll;
     const rng_state = stuck.rules.rngState();
     harness.ctx.crash_after_resolve = false;
-    const resumed = try handle(&harness.ctx, groupMsg("m-resume-c", "g-resume", "host", "keep going"));
+    const conv = try harness.ctx.sessions.open("group:g-resume");
+    const resumed = (try finishGameTimeout(&harness.ctx, conv, stuck)).?;
     defer harness.allocator.free(resumed);
     try std.testing.expectEqualStrings("The lantern answers.", resumed);
     const game = harness.games.getByChannel("group:g-resume", null).?;
