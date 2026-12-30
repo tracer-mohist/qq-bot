@@ -225,6 +225,54 @@ test "C2C chat through live REST and DeepSeek mock" {
     try std.testing.expectEqual(@as(u32, 1), harness.deepseek.calls.load(.seq_cst));
 }
 
+test "live REST duplicate send code acks the same pair" {
+    const io = std.testing.io;
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    harness.qq.rejectNext(40054005, 1);
+    try harness.serve();
+    try harness.deepseek.enqueue(.{ .json = "pong-from-mock" });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    try live.app.handleAndReply(c2c("m-dup-live", "u-dup-live", "hello table"));
+    try std.testing.expectEqual(@as(usize, 0), harness.qq.replyCount());
+    try std.testing.expectEqual(@as(u32, 1), harness.qq.sendAttemptCount());
+    try std.testing.expectEqual(@as(i32, 1), harness.qq.lastAttemptSeq());
+    try std.testing.expect(live.app.dedup.lookup(&.{"m-dup-live"}).?.acked);
+    try std.testing.expectEqual(@as(usize, 0), live.app.outbox.items.items.len);
+}
+
+test "live REST permanent rejection is dropped without retry" {
+    const io = std.testing.io;
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    harness.qq.rejectNext(40054004, 4);
+    try harness.serve();
+    try harness.deepseek.enqueue(.{ .json = "pong-from-mock" });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    try live.app.handleAndReply(c2c("m-drop-live", "u-drop-live", "hello table"));
+    try std.testing.expectEqual(@as(usize, 0), harness.qq.replyCount());
+    try std.testing.expectEqual(@as(u32, 1), harness.qq.sendAttemptCount());
+    try std.testing.expect(!live.app.dedup.lookup(&.{"m-drop-live"}).?.acked);
+    try std.testing.expect(live.app.dedup.lookup(&.{"m-drop-live"}).?.dropped);
+    try std.testing.expectEqual(@as(usize, 0), live.app.outbox.items.items.len);
+    try live.app.handleAndReply(c2c("m-drop-live", "u-drop-live", "hello table"));
+    try std.testing.expectEqual(@as(u32, 1), harness.qq.sendAttemptCount());
+}
+
 test "C2C TRPG narrative round uses the real app and DeepSeek mock" {
     const io = std.testing.io;
     var harness = try Harness.start(std.testing.allocator, io);

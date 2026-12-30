@@ -113,7 +113,7 @@ pub const QqAdapter = struct {
         return .{ .ptr = self, .replyFn = reply };
     }
 
-    fn reply(ptr: *anyopaque, target: ports.ReplyTarget, content: []const u8, msg_seq: i32) ports.QqError!void {
+    fn reply(ptr: *anyopaque, target: ports.ReplyTarget, content: []const u8, msg_seq: i32) ports.QqError!ports.ReplyOutcome {
         const self: *QqAdapter = @ptrCast(@alignCast(ptr));
         var result = switch (target.kind) {
             .c2c => self.session.api.replyC2c(target.user_openid, target.message_id, content, msg_seq),
@@ -122,9 +122,21 @@ pub const QqAdapter = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SendFailed,
         };
-        result.deinit();
+        defer result.deinit();
+        return replyOutcomeFromSend(result);
     }
 };
+
+fn replyOutcomeFromSend(result: qq_api.SendOutcome) ports.ReplyOutcome {
+    return switch (result) {
+        .sent => .{ .sent = true },
+        .rejected => |api_err| .{
+            .sent = false,
+            .http_status = api_err.http_status,
+            .err_code = api_err.err_code,
+        },
+    };
+}
 
 pub fn inboundFromEvent(parsed: *const ParsedEvent) ?ports.InboundMessage {
     const conv = parsed.conversation() orelse return null;
@@ -170,6 +182,22 @@ test "qq-api fixtures expose C2C and group identity" {
     try std.testing.expect(group_msg.kind == .group);
     try std.testing.expectEqualStrings("GROUPOPENID", group_msg.group_openid);
     try std.testing.expectEqualStrings("MEMBEROPENID", group_msg.member_openid);
+}
+
+test "live adapter keeps rejected SendOutcome err_code" {
+    const rejected = replyOutcomeFromSend(.{
+        .rejected = .{ .http_status = 200, .err_code = 40054005 },
+    });
+    try std.testing.expect(!rejected.sent);
+    try std.testing.expectEqual(@as(u16, 200), rejected.http_status);
+    try std.testing.expectEqual(@as(?i64, 40054005), rejected.err_code);
+
+    const missing = replyOutcomeFromSend(.{
+        .rejected = .{ .http_status = 429 },
+    });
+    try std.testing.expect(!missing.sent);
+    try std.testing.expectEqual(@as(u16, 429), missing.http_status);
+    try std.testing.expect(missing.err_code == null);
 }
 
 test "content adapter renders bot-content keys" {

@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 pub const Outcome = struct {
     reply: []u8,
     acked: bool = false,
+    dropped: bool = false,
     msg_seq: i32 = 1,
 };
 
@@ -59,7 +60,17 @@ pub const Store = struct {
     }
 
     pub fn markAcked(self: *Store, keys: []const []const u8) void {
-        if (self.lookup(keys)) |outcome| outcome.acked = true;
+        if (self.lookup(keys)) |outcome| {
+            outcome.acked = true;
+            outcome.dropped = false;
+        }
+    }
+
+    pub fn markDropped(self: *Store, keys: []const []const u8) void {
+        if (self.lookup(keys)) |outcome| {
+            outcome.dropped = true;
+            outcome.acked = false;
+        }
     }
 
     pub fn setSeq(self: *Store, keys: []const []const u8, msg_seq: i32) void {
@@ -76,7 +87,8 @@ pub const Store = struct {
             const outcome = entry.value_ptr.*;
             if (emitted.contains(outcome)) continue;
             try emitted.put(outcome, {});
-            try out.appendSlice(allocator, if (outcome.acked) "1" else "0");
+            const flag: []const u8 = if (outcome.acked) "1" else if (outcome.dropped) "2" else "0";
+            try out.appendSlice(allocator, flag);
             try out.append(allocator, ' ');
             try out.print(allocator, "{d} ", .{outcome.msg_seq});
             var keys = self.seen.iterator();
@@ -98,16 +110,18 @@ pub const Store = struct {
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (line.len < 2) continue;
-            if (line[0] == '0' or line[0] == '1') {
+            if (line[0] == '0' or line[0] == '1' or line[0] == '2') {
                 if (std.mem.indexOfScalar(u8, line, '\t')) |_| {
                     try self.loadOutcome(line);
                     continue;
                 }
             }
             const acked = line[line.len - 1] == '1';
+            const dropped = line[line.len - 1] == '2';
             const key = line[0 .. line.len - 1];
             try self.record(&.{key}, "");
             if (acked) self.markAcked(&.{key});
+            if (dropped) self.markDropped(&.{key});
         }
     }
 
@@ -117,7 +131,10 @@ pub const Store = struct {
         const reply = try unescape(self.allocator, line[tab + 1 ..]);
         defer self.allocator.free(reply);
         var parts = std.mem.splitScalar(u8, head, ' ');
-        const acked = (parts.next() orelse return)[0] == '1';
+        const flag = (parts.next() orelse return);
+        if (flag.len == 0) return;
+        const acked = flag[0] == '1';
+        const dropped = flag[0] == '2';
         const seq = std.fmt.parseInt(i32, parts.next() orelse "1", 10) catch 1;
         const key_blob = parts.rest();
         var keys_buf: [8][]u8 = undefined;
@@ -136,6 +153,7 @@ pub const Store = struct {
         try self.record(keys[0..key_count], reply);
         self.setSeq(keys[0..key_count], seq);
         if (acked) self.markAcked(keys[0..key_count]);
+        if (dropped) self.markDropped(keys[0..key_count]);
     }
 };
 
@@ -195,4 +213,21 @@ test "dedup snapshot restores reply and msg_seq" {
     try std.testing.expectEqualStrings("pong", outcome.reply);
     try std.testing.expectEqual(@as(i32, 3), outcome.msg_seq);
     try std.testing.expect(outcome.acked);
+}
+
+test "dedup snapshot restores a dropped send" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    try store.record(&.{ "evt-2", "msg-2" }, "pong");
+    store.setSeq(&.{"msg-2"}, 1);
+    store.markDropped(&.{"msg-2"});
+    const encoded = try store.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Store.init(std.testing.allocator);
+    defer restored.deinit();
+    try restored.load(encoded);
+    const outcome = restored.lookup(&.{"msg-2"}).?;
+    try std.testing.expect(!outcome.acked);
+    try std.testing.expect(outcome.dropped);
+    try std.testing.expectEqualStrings("pong", outcome.reply);
 }

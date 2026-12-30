@@ -36,8 +36,11 @@ pub const CrashPoint = enum {
 pub const MockQq = struct {
     allocator: Allocator,
     sends: std.ArrayList(Send) = .empty,
+    attempts: std.ArrayList(Send) = .empty,
     received: std.StringHashMap(void),
     fail_sends: u32 = 0,
+    reject_code: ?i64 = null,
+    reject_left: u32 = 0,
 
     pub const Send = struct {
         message_id: []u8,
@@ -53,15 +56,20 @@ pub const MockQq = struct {
     }
 
     pub fn deinit(self: *MockQq) void {
-        for (self.sends.items) |send| {
-            self.allocator.free(send.message_id);
-            self.allocator.free(send.content);
-        }
-        self.sends.deinit(self.allocator);
+        freeSends(self.allocator, &self.sends);
+        freeSends(self.allocator, &self.attempts);
         var it = self.received.iterator();
         while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
         self.received.deinit();
         self.* = undefined;
+    }
+
+    fn freeSends(allocator: Allocator, list: *std.ArrayList(Send)) void {
+        for (list.items) |send| {
+            allocator.free(send.message_id);
+            allocator.free(send.content);
+        }
+        list.deinit(allocator);
     }
 
     pub fn noteReceived(self: *MockQq, message_id: []const u8) Allocator.Error!void {
@@ -75,18 +83,31 @@ pub const MockQq = struct {
         return .{ .ptr = self, .replyFn = reply };
     }
 
-    fn reply(ptr: *anyopaque, target: ports.ReplyTarget, content: []const u8, msg_seq: i32) ports.QqError!void {
+    fn reply(ptr: *anyopaque, target: ports.ReplyTarget, content: []const u8, msg_seq: i32) ports.QqError!ports.ReplyOutcome {
         const self: *MockQq = @ptrCast(@alignCast(ptr));
         if (!self.received.contains(target.message_id)) return error.InvalidPayload;
+        try self.attempts.append(self.allocator, .{
+            .message_id = try self.allocator.dupe(u8, target.message_id),
+            .content = try self.allocator.dupe(u8, content),
+            .msg_seq = msg_seq,
+        });
         if (self.fail_sends > 0) {
             self.fail_sends -= 1;
             return error.SendFailed;
+        }
+        if (self.reject_code) |code| {
+            if (self.reject_left > 0) {
+                self.reject_left -= 1;
+                if (self.reject_left == 0) self.reject_code = null;
+                return .{ .sent = false, .http_status = 200, .err_code = code };
+            }
         }
         try self.sends.append(self.allocator, .{
             .message_id = try self.allocator.dupe(u8, target.message_id),
             .content = try self.allocator.dupe(u8, content),
             .msg_seq = msg_seq,
         });
+        return .{ .sent = true };
     }
 };
 
@@ -481,12 +502,11 @@ pub const App = struct {
         var seq_buf: [32]u8 = undefined;
         const keys = try dedupKeys(message, &seq_buf);
         if (self.dedup.lookup(&keys)) |outcome| {
-            if (!outcome.acked) {
+            if (!outcome.acked and !outcome.dropped) {
                 if (self.outbox.items.items.len > 0) {
                     try self.drainOutbox();
                 } else {
-                    try self.sendStored(message, outcome.reply, outcome.msg_seq);
-                    self.dedup.markAcked(&keys);
+                    try self.sendStored(message, outcome.reply, outcome.msg_seq, &keys);
                 }
             }
             try self.publishResumeWatermark(message);
@@ -573,7 +593,7 @@ pub const App = struct {
         if (self.crash_point == .after_commit_before_send) return error.SimulatedCrash;
         try self.drainOutbox();
         const outcome = self.dedup.lookup(&keys) orelse return error.SendFailed;
-        if (!outcome.acked) return error.SendFailed;
+        if (!outcome.acked and !outcome.dropped) return error.SendFailed;
         try self.persistNow();
     }
 
@@ -609,23 +629,70 @@ pub const App = struct {
                 waited_ms += remain;
                 continue;
             }
-            try self.qqPort().reply(item.target, item.content, item.msg_seq);
+            if (item.retries >= send_retry_limit) return error.SendFailed;
+            const outcome = try self.qqPort().reply(item.target, item.content, item.msg_seq);
             self.outbox.markSent(now);
             try self.persistNow();
             if (self.crash_point == .after_send_before_ack) return error.SimulatedCrash;
-            const sent = self.outbox.pop().?;
-            self.dedup.markAcked(&.{sent.message_id_owned});
-            outbox_mod.freeItem(self.allocator, sent);
+            switch (classifySend(outcome)) {
+                .ack => {
+                    const sent = self.outbox.pop().?;
+                    self.dedup.markAcked(&.{sent.message_id_owned});
+                    outbox_mod.freeItem(self.allocator, sent);
+                    try self.persistNow();
+                },
+                .drop => {
+                    try observe.logSendRejection(outcome.err_code, outcome.http_status, true);
+                    const dropped = self.outbox.pop().?;
+                    self.dedup.markDropped(&.{dropped.message_id_owned});
+                    outbox_mod.freeItem(self.allocator, dropped);
+                    try self.persistNow();
+                },
+                .retry_later => {
+                    try observe.logSendRejection(outcome.err_code, outcome.http_status, false);
+                    item.retries += 1;
+                    try self.persistNow();
+                    if (item.retries >= send_retry_limit) return error.SendFailed;
+                },
+                .hold => {
+                    try observe.logSendRejection(outcome.err_code, outcome.http_status, false);
+                    return error.SendFailed;
+                },
+            }
         }
     }
 
-    fn sendStored(self: *App, message: ports.InboundMessage, content: []const u8, msg_seq: i32) !void {
-        try self.qqPort().reply(.{
-            .kind = message.kind,
-            .user_openid = message.user_openid,
-            .group_openid = message.group_openid,
-            .message_id = message.message_id,
-        }, content, msg_seq);
+    fn sendStored(self: *App, message: ports.InboundMessage, content: []const u8, msg_seq: i32, keys: []const []const u8) !void {
+        var retries: u32 = 0;
+        while (true) {
+            const outcome = try self.qqPort().reply(.{
+                .kind = message.kind,
+                .user_openid = message.user_openid,
+                .group_openid = message.group_openid,
+                .message_id = message.message_id,
+            }, content, msg_seq);
+            switch (classifySend(outcome)) {
+                .ack => {
+                    self.dedup.markAcked(keys);
+                    return;
+                },
+                .drop => {
+                    try observe.logSendRejection(outcome.err_code, outcome.http_status, true);
+                    self.dedup.markDropped(keys);
+                    try self.persistNow();
+                    return;
+                },
+                .retry_later => {
+                    try observe.logSendRejection(outcome.err_code, outcome.http_status, false);
+                    retries += 1;
+                    if (retries >= send_retry_limit) return error.SendFailed;
+                },
+                .hold => {
+                    try observe.logSendRejection(outcome.err_code, outcome.http_status, false);
+                    return error.SendFailed;
+                },
+            }
+        }
     }
 
     fn recordIntent(self: *App, kind: []const u8, key: []const u8) !void {
@@ -712,9 +779,38 @@ pub const App = struct {
         if (self.offline) {
             for (self.outbox.items.items) |item| try self.mock_qq.noteReceived(item.target.message_id);
         }
-        try self.drainOutbox();
+        self.drainOutbox() catch |err| {
+            if (!isSendFailure(err)) return err;
+            try observe.logError("restore send failed", err);
+        };
     }
 };
+
+const send_retry_limit: u32 = 3;
+
+const SendClass = enum { ack, drop, retry_later, hold };
+
+fn classifySend(outcome: ports.ReplyOutcome) SendClass {
+    if (outcome.sent) return .ack;
+    if (outcome.err_code) |code| {
+        if (code == 40054005) return .ack;
+        if (isRetryLater(code)) return .retry_later;
+        if (isPermanentDrop(code)) return .drop;
+    }
+    if (outcome.http_status == 429) return .retry_later;
+    return .hold;
+}
+
+fn isRetryLater(code: i64) bool {
+    return code == 40054006 or code == 40034004 or code == 50055001 or code == 50055002 or code == 50055006;
+}
+
+fn isPermanentDrop(code: i64) bool {
+    return switch (code) {
+        40054004, 40034101, 40054003, 40054013, 40054002, 40054008, 40034005, 304103, 40034026, 40034128, 40034122, 40034145, 40034146, 40034006, 40054007, 40054017, 40054018, 40054010, 22006, 304061 => true,
+        else => false,
+    };
+}
 
 const Replay = struct {
     app: *App,
@@ -1408,6 +1504,178 @@ test "mock qq rejects a message id that was never received" {
         .group_openid = "g-mock",
         .message_id = "timeout",
     }, "nope", 1));
+}
+
+test "rejected send is not marked acked" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, testRuntime(dir_path));
+    defer deinitApp(&app);
+    app.mock_qq.reject_code = 40011003;
+    app.mock_qq.reject_left = 1;
+    try std.testing.expectError(error.SendFailed, app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-rej",
+        .content = "/help",
+        .user_openid = "u-rej",
+        .event_id = "e-rej",
+    }));
+    try std.testing.expectEqual(@as(usize, 0), app.mock_qq.sends.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
+    try std.testing.expect(!app.dedup.lookup(&.{"m-rej"}).?.acked);
+    try std.testing.expect(!app.dedup.lookup(&.{"m-rej"}).?.dropped);
+}
+
+test "duplicate send code acks the same msg_id and msg_seq" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, testRuntime(dir_path));
+    defer deinitApp(&app);
+    app.mock_qq.reject_code = 40054005;
+    app.mock_qq.reject_left = 1;
+    try app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-dup-ack",
+        .content = "/help",
+        .user_openid = "u-dup-ack",
+        .event_id = "e-dup-ack",
+    });
+    try std.testing.expectEqual(@as(usize, 1), app.mock_qq.attempts.items.len);
+    try std.testing.expectEqual(@as(i32, 1), app.mock_qq.attempts.items[0].msg_seq);
+    try std.testing.expectEqual(@as(usize, 0), app.mock_qq.sends.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.outbox.items.items.len);
+    try std.testing.expect(app.dedup.lookup(&.{"m-dup-ack"}).?.acked);
+}
+
+test "retry-later send reuses the same pair then acks" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var app = try App.initOffline(std.testing.allocator, io, testRuntime(dir_path));
+    defer deinitApp(&app);
+    app.mock_qq.reject_code = 40054006;
+    app.mock_qq.reject_left = 1;
+    try app.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-retry",
+        .content = "/help",
+        .user_openid = "u-retry",
+        .event_id = "e-retry",
+    });
+    try std.testing.expectEqual(@as(usize, 2), app.mock_qq.attempts.items.len);
+    try std.testing.expectEqual(app.mock_qq.attempts.items[0].msg_seq, app.mock_qq.attempts.items[1].msg_seq);
+    try std.testing.expectEqualStrings("m-retry", app.mock_qq.attempts.items[0].message_id);
+    try std.testing.expectEqualStrings("m-retry", app.mock_qq.attempts.items[1].message_id);
+    try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
+    try std.testing.expect(app.dedup.lookup(&.{"m-retry"}).?.acked);
+}
+
+test "retry-later send stops after the bounded attempts" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer deinitApp(&app);
+        app.mock_qq.reject_code = 50055002;
+        app.mock_qq.reject_left = 8;
+        try std.testing.expectError(error.SendFailed, app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-bound",
+            .content = "/help",
+            .user_openid = "u-bound",
+            .event_id = "e-bound",
+        }));
+        try std.testing.expectEqual(@as(usize, 3), app.mock_qq.attempts.items.len);
+        try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
+        try std.testing.expectEqual(@as(u32, 3), app.outbox.items.items[0].retries);
+        try std.testing.expect(!app.dedup.lookup(&.{"m-bound"}).?.acked);
+        try std.testing.expectEqual(@as(i32, 1), app.outbox.items.items[0].msg_seq);
+    }
+    var restored = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&restored);
+    try std.testing.expectEqual(@as(usize, 1), restored.outbox.items.items.len);
+    try std.testing.expectEqual(@as(u32, 3), restored.outbox.items.items[0].retries);
+    try std.testing.expect(!restored.dedup.lookup(&.{"m-bound"}).?.acked);
+}
+
+test "permanent send rejection is logged and removed without retry" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    observe.startCapture(std.testing.allocator);
+    defer observe.stopCapture();
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer deinitApp(&app);
+        app.mock_qq.reject_code = 40054004;
+        app.mock_qq.reject_left = 4;
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-drop",
+            .content = "/help",
+            .user_openid = "u-drop",
+            .event_id = "e-drop",
+        });
+        try std.testing.expectEqual(@as(usize, 1), app.mock_qq.attempts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.mock_qq.sends.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.outbox.items.items.len);
+        try std.testing.expect(!app.dedup.lookup(&.{"m-drop"}).?.acked);
+        try std.testing.expect(app.dedup.lookup(&.{"m-drop"}).?.dropped);
+        try std.testing.expect(std.mem.indexOf(u8, observe.captured(), "\"err_code\":40054004") != null);
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-drop",
+            .content = "/help",
+            .user_openid = "u-drop",
+            .event_id = "e-drop",
+        });
+        try std.testing.expectEqual(@as(usize, 1), app.mock_qq.attempts.items.len);
+    }
+    var restored = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&restored);
+    try restored.handleAndReply(.{
+        .kind = .c2c,
+        .message_id = "m-drop",
+        .content = "/help",
+        .user_openid = "u-drop",
+        .event_id = "e-drop",
+    });
+    try std.testing.expectEqual(@as(usize, 0), restored.mock_qq.attempts.items.len);
+    try std.testing.expect(restored.dedup.lookup(&.{"m-drop"}).?.dropped);
+}
+
+test "classify send outcomes for the Issue 14 codes" {
+    try std.testing.expect(classifySend(.{ .sent = true }) == .ack);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40054005 }) == .ack);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40054006 }) == .retry_later);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40034004 }) == .retry_later);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 50055001 }) == .retry_later);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 50055002 }) == .retry_later);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 50055006 }) == .retry_later);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40054004 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40034005 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40034128 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40054002 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40054008 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40034145 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40034006 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40054017 }) == .drop);
+    try std.testing.expect(classifySend(.{ .sent = false, .err_code = 40011003 }) == .hold);
 }
 
 test "journal deliberation without a tab fails restore" {

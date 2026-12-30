@@ -47,6 +47,13 @@ pub const QqError = error{
     InvalidPayload,
 } || Allocator.Error;
 
+/// REST send result inspected by the application. Transport failures stay errors.
+pub const ReplyOutcome = struct {
+    sent: bool,
+    http_status: u16 = 200,
+    err_code: ?i64 = null,
+};
+
 pub const ContentKey = enum {
     prompt_system,
     copy_help,
@@ -102,9 +109,9 @@ pub const ChatTurn = struct {
 
 pub const Qq = struct {
     ptr: *anyopaque,
-    replyFn: *const fn (ptr: *anyopaque, target: ReplyTarget, content: []const u8, msg_seq: i32) QqError!void,
+    replyFn: *const fn (ptr: *anyopaque, target: ReplyTarget, content: []const u8, msg_seq: i32) QqError!ReplyOutcome,
 
-    pub fn reply(self: Qq, target: ReplyTarget, content: []const u8, msg_seq: i32) QqError!void {
+    pub fn reply(self: Qq, target: ReplyTarget, content: []const u8, msg_seq: i32) QqError!ReplyOutcome {
         return self.replyFn(self.ptr, target, content, msg_seq);
     }
 };

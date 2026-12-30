@@ -11,6 +11,7 @@ pub const Item = struct {
     message_id_owned: []u8,
     content: []u8,
     msg_seq: i32 = 1,
+    retries: u32 = 0,
 };
 
 pub const Outbox = struct {
@@ -115,6 +116,8 @@ pub const Outbox = struct {
             try appendEscaped(allocator, &out, item.message_id_owned);
             try out.append(allocator, '\t');
             try appendEscaped(allocator, &out, item.content);
+            try out.append(allocator, '\t');
+            try out.print(allocator, "{d}", .{item.retries});
             try out.append(allocator, '\n');
         }
         return out.toOwnedSlice(allocator);
@@ -144,8 +147,9 @@ pub const Outbox = struct {
             errdefer self.allocator.free(group);
             const msg_id = try unescape(self.allocator, fields.next() orelse "");
             errdefer self.allocator.free(msg_id);
-            const content = try unescape(self.allocator, fields.rest());
+            const content = try unescape(self.allocator, fields.next() orelse "");
             errdefer self.allocator.free(content);
+            const retries = std.fmt.parseInt(u32, fields.rest(), 10) catch 0;
             var head_parts = std.mem.splitScalar(u8, head, ' ');
             const kind_name = head_parts.next() orelse continue;
             const seq = std.fmt.parseInt(i32, head_parts.next() orelse "1", 10) catch 1;
@@ -163,6 +167,7 @@ pub const Outbox = struct {
                 .message_id_owned = msg_id,
                 .content = content,
                 .msg_seq = seq,
+                .retries = retries,
             });
         }
     }
@@ -267,4 +272,28 @@ test "outbox snapshot restores pending seq" {
     try std.testing.expectEqual(@as(usize, 1), restored.items.items.len);
     try std.testing.expectEqual(@as(i32, 1), restored.items.items[0].msg_seq);
     try std.testing.expectEqualStrings("hello", restored.items.items[0].content);
+    try std.testing.expectEqual(@as(u32, 0), restored.items.items[0].retries);
+}
+
+test "outbox snapshot restores retry count" {
+    var box = Outbox.init(std.testing.allocator, 8, 0);
+    defer box.deinit();
+    try box.enqueue(.{ .kind = .c2c, .user_openid = "u1", .message_id = "m1" }, "hello");
+    box.items.items[0].retries = 2;
+    const encoded = try box.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    var restored = Outbox.init(std.testing.allocator, 8, 0);
+    defer restored.deinit();
+    try restored.load(encoded);
+    try std.testing.expectEqual(@as(u32, 2), restored.items.items[0].retries);
+    try std.testing.expectEqual(@as(i32, 1), restored.items.items[0].msg_seq);
+}
+
+test "outbox load keeps a snapshot without a retry field" {
+    var box = Outbox.init(std.testing.allocator, 8, 0);
+    defer box.deinit();
+    try box.load("L 0\nI c2c 1 u1\t\tm1\thello\n");
+    try std.testing.expectEqual(@as(usize, 1), box.items.items.len);
+    try std.testing.expectEqual(@as(u32, 0), box.items.items[0].retries);
+    try std.testing.expectEqualStrings("hello", box.items.items[0].content);
 }
