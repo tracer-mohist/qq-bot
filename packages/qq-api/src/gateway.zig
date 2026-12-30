@@ -152,7 +152,13 @@ pub const Gateway = struct {
         if (delay > previous_max) self.max_backoff_ms.store(delay, .release);
         self.reconnect_attempt += 1;
         if (delay == 0) return;
-        try self.io.sleep(.fromMilliseconds(delay), .awake);
+        var remaining = delay;
+        while (remaining > 0) {
+            if (self.stop_flag.load(.acquire)) return;
+            const slice = @min(remaining, 50);
+            try self.io.sleep(.fromMilliseconds(slice), .awake);
+            remaining -= slice;
+        }
     }
 
     fn markHealthySession(self: *Gateway) void {
@@ -361,7 +367,13 @@ fn heartbeatLoop(state: *HeartbeatState) void {
 fn heartbeatLoopOnce(state: *HeartbeatState) !void {
     const interval_ms: i64 = @intCast(state.gateway.heartbeat_interval_ms);
     while (!heartbeatStopped(state)) {
-        try state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake);
+        var remaining = interval_ms;
+        while (remaining > 0) {
+            if (heartbeatStopped(state)) return;
+            const slice = @min(remaining, 50);
+            try state.gateway.io.sleep(.fromMilliseconds(slice), .awake);
+            remaining -= slice;
+        }
         if (heartbeatStopped(state)) return;
         const beat = try encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq);
         defer state.gateway.allocator.free(beat);
