@@ -291,10 +291,11 @@ pub const App = struct {
         self.webhook_server = &server;
         defer self.webhook_server = null;
         defer server.deinit();
-        defer server.stop() catch |err| {
-            if (self.handler_error == null) self.handler_error = err;
+        server.serve() catch |serve_err| {
+            try server.stop();
+            return serve_err;
         };
-        try server.serve();
+        try server.stop();
         if (self.handler_error) |err| {
             try logErrName(self.io, "handler stopped", err);
             return err;

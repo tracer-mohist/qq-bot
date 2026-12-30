@@ -13,13 +13,8 @@ pub const dummy_token = "e2e-qq-token";
 pub const dummy_app_id = "e2e-local-app";
 pub const dummy_credential = "local-fixture-credential";
 
-pub const Channel = enum { c2c, group };
-
 pub const Reply = struct {
-    channel: Channel,
-    target_openid: []u8,
     content: []u8,
-    msg_id: []u8,
     msg_seq: i32,
 };
 
@@ -38,7 +33,6 @@ pub const Mock = struct {
     resume_session_ok: std.atomic.Value(bool) = .init(false),
     last_dispatch_seq: std.atomic.Value(i64) = .init(0),
     drop_ws: std.atomic.Value(bool) = .init(false),
-    ws_connected: std.atomic.Value(bool) = .init(false),
     ws: ?*std.http.Server.WebSocket = null,
     ws_stream: ?Io.net.Stream = null,
     replies: std.ArrayList(Reply) = .empty,
@@ -74,9 +68,7 @@ pub const Mock = struct {
         for (self.workers.items) |worker| worker.join();
         self.workers.deinit(self.allocator);
         for (self.replies.items) |reply| {
-            self.allocator.free(reply.target_openid);
             self.allocator.free(reply.content);
-            self.allocator.free(reply.msg_id);
         }
         self.replies.deinit(self.allocator);
         self.mutex.unlock(self.io);
@@ -114,20 +106,6 @@ pub const Mock = struct {
         try self.sendDispatch(payload);
     }
 
-    pub fn injectGroupAt(
-        self: *Mock,
-        msg_id: []const u8,
-        group_openid: []const u8,
-        member_openid: []const u8,
-        content: []const u8,
-    ) !void {
-        const payload = try std.fmt.allocPrint(self.allocator,
-            \\{{"id":"evt-{s}","op":0,"s":{d},"t":"GROUP_AT_MESSAGE_CREATE","d":{{"id":"{s}","content":"{s}","group_openid":"{s}","author":{{"member_openid":"{s}","member_role":"member"}},"message_type":0,"message_scene":{{"ext":["msg_idx=IDX-{s}"]}}}}}}
-        , .{ msg_id, self.nextSeq(), msg_id, content, group_openid, member_openid, msg_id });
-        defer self.allocator.free(payload);
-        try self.sendDispatch(payload);
-    }
-
     pub fn wakeGateway(self: *Mock) !void {
         self.wake_requested.store(true, .seq_cst);
         self.mutex.lockUncancelable(self.io);
@@ -143,7 +121,6 @@ pub const Mock = struct {
 
     pub fn dropWebsocket(self: *Mock) !void {
         self.drop_ws.store(true, .seq_cst);
-        self.ws_connected.store(false, .seq_cst);
         self.identified.store(false, .seq_cst);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -172,13 +149,6 @@ pub const Mock = struct {
         defer self.mutex.unlock(self.io);
         if (self.replies.items.len == 0) return null;
         return self.replies.items[self.replies.items.len - 1].content;
-    }
-
-    pub fn lastReplySeq(self: *Mock) ?i32 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.replies.items.len == 0) return null;
-        return self.replies.items[self.replies.items.len - 1].msg_seq;
     }
 
     pub fn replySeqAt(self: *Mock, index: usize) ?i32 {
@@ -303,12 +273,12 @@ fn handleConnection(mock: *Mock, stream: Io.net.Stream) !void {
         }
 
         if (request.head.method == .POST and std.mem.startsWith(u8, target, "/v2/users/") and std.mem.endsWith(u8, target, "/messages")) {
-            try recordReply(mock, &request, .c2c, target, "/v2/users/", "/messages");
+            try recordReply(mock, &request);
             continue;
         }
 
         if (request.head.method == .POST and std.mem.startsWith(u8, target, "/v2/groups/") and std.mem.endsWith(u8, target, "/messages")) {
-            try recordReply(mock, &request, .group, target, "/v2/groups/", "/messages");
+            try recordReply(mock, &request);
             continue;
         }
 
@@ -321,37 +291,25 @@ fn handleConnection(mock: *Mock, stream: Io.net.Stream) !void {
 fn recordReply(
     mock: *Mock,
     request: *std.http.Server.Request,
-    channel: Channel,
-    target: []const u8,
-    prefix: []const u8,
-    suffix: []const u8,
 ) !void {
     if (net.headerValue(request, "authorization")) |auth| {
         if (std.mem.indexOf(u8, auth, dummy_token) != null) mock.seen_auth.store(true, .seq_cst);
     }
-    const openid = target[prefix.len .. target.len - suffix.len];
     const body = try net.readBody(mock.allocator, request);
     defer mock.allocator.free(body);
 
     const ReplyBody = struct {
         content: []const u8 = "",
-        msg_id: []const u8 = "",
         msg_seq: i32 = 0,
     };
-    var parsed = std.json.parseFromSlice(ReplyBody, mock.allocator, body, .{
+    var parsed = try std.json.parseFromSlice(ReplyBody, mock.allocator, body, .{
         .ignore_unknown_fields = true,
-    }) catch {
-        try net.respondJson(request, .bad_request, "{\"message\":\"invalid reply\"}");
-        return;
-    };
+    });
     defer parsed.deinit();
 
     mock.mutex.lockUncancelable(mock.io);
     mock.replies.append(mock.allocator, .{
-        .channel = channel,
-        .target_openid = try mock.allocator.dupe(u8, openid),
         .content = try mock.allocator.dupe(u8, parsed.value.content),
-        .msg_id = try mock.allocator.dupe(u8, parsed.value.msg_id),
         .msg_seq = parsed.value.msg_seq,
     }) catch |err| {
         mock.mutex.unlock(mock.io);
@@ -368,7 +326,6 @@ fn serveWebsocket(mock: *Mock, stream: Io.net.Stream, ws: *std.http.Server.WebSo
     mock.ws = ws;
     mock.ws_stream = stream;
     mock.mutex.unlock(mock.io);
-    mock.ws_connected.store(true, .seq_cst);
     defer {
         mock.mutex.lockUncancelable(mock.io);
         if (mock.ws == ws) {
@@ -376,7 +333,6 @@ fn serveWebsocket(mock: *Mock, stream: Io.net.Stream, ws: *std.http.Server.WebSo
             mock.ws_stream = null;
         }
         mock.mutex.unlock(mock.io);
-        mock.ws_connected.store(false, .seq_cst);
     }
 
     // Short interval so Gateway.run can join the heartbeat thread after close 4914.
