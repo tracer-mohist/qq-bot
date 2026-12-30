@@ -124,6 +124,9 @@ pub const App = struct {
     crash_point: CrashPoint = .none,
     persist_on_deinit: bool = true,
     persist_failed: bool = false,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    stop_watch_done: std.atomic.Value(bool) = .init(false),
+    stop_error: ?anyerror = null,
 
     pub fn init(
         allocator: Allocator,
@@ -140,7 +143,7 @@ pub const App = struct {
 
         var app = try blank(allocator, io, runtime, secrets);
         app.persist_on_deinit = false;
-        errdefer app.deinit();
+        errdefer deinitApp(&app);
         app.qq_session = qq_session;
         app.model_adapter = try live.ModelAdapter.init(allocator, io, environ, runtime);
         app.bindLive();
@@ -156,7 +159,7 @@ pub const App = struct {
             .deepseek_api_key = "test",
         });
         app.persist_on_deinit = false;
-        errdefer app.deinit();
+        errdefer deinitApp(&app);
         app.offline = true;
         app.mock_qq = MockQq.init(allocator);
         app.bindOffline();
@@ -184,8 +187,18 @@ pub const App = struct {
         };
     }
 
-    pub fn deinit(self: *App) void {
-        if (self.persist_on_deinit) self.persistNow() catch {};
+    pub fn deinit(self: *App) !void {
+        var persist_err: ?anyerror = null;
+        if (self.persist_on_deinit) {
+            self.persistFinalSnapshot() catch |err| {
+                persist_err = err;
+            };
+        }
+        self.release();
+        if (persist_err) |err| return err;
+    }
+
+    fn release(self: *App) void {
         if (self.model_adapter) |*adapter| adapter.deinit();
         if (self.offline) self.mock_qq.deinit();
         self.sessions.deinit();
@@ -202,6 +215,19 @@ pub const App = struct {
         if (self.gateway_session.len > 0) self.allocator.free(self.gateway_session);
         if (self.qq_session) |session| session.destroy();
         self.* = undefined;
+    }
+
+    pub fn requestStop(self: *App) !void {
+        self.stop_requested.store(true, .release);
+        if (self.gateway) |gateway| gateway.stop();
+        if (self.webhook_server) |server| try server.stop();
+    }
+
+    fn persistFinalSnapshot(self: *App) !void {
+        self.persistNow() catch |err| {
+            logErrName(self.io, "final snapshot failed", err) catch |log_err| return log_err;
+            return err;
+        };
     }
 
     fn bindLive(self: *App) void {
@@ -244,9 +270,38 @@ pub const App = struct {
     }
 
     pub fn run(self: *App) !void {
-        switch (self.runtime.transport) {
-            .websocket => try self.runWebsocket(),
-            .webhook => try self.runWebhook(),
+        self.stop_requested.store(false, .release);
+        self.stop_watch_done.store(false, .release);
+        self.stop_error = null;
+        stop_signal_received.store(false, .release);
+        installStopSignals();
+        defer restoreStopSignals();
+
+        var watch = StopWatch{ .app = self };
+        const watch_thread = try std.Thread.spawn(.{}, StopWatch.loop, .{&watch});
+        var watch_joined = false;
+        defer if (!watch_joined) {
+            self.stop_watch_done.store(true, .release);
+            watch_thread.join();
+        };
+
+        const transport_result = switch (self.runtime.transport) {
+            .websocket => self.runWebsocket(),
+            .webhook => self.runWebhook(),
+        };
+        self.stop_watch_done.store(true, .release);
+        watch_thread.join();
+        watch_joined = true;
+        if (self.stop_error) |err| {
+            transport_result catch |transport_err| {
+                logErrName(self.io, "runtime stopped", transport_err) catch |log_err| return log_err;
+            };
+            try self.persistFinalSnapshot();
+            return err;
+        }
+        try transport_result;
+        if (stop_signal_received.load(.acquire) or self.stop_requested.load(.acquire)) {
+            try self.persistFinalSnapshot();
         }
     }
 
@@ -269,6 +324,7 @@ pub const App = struct {
         defer gateway.deinit();
         self.gateway = &gateway;
         defer self.gateway = null;
+        if (self.stop_requested.load(.acquire) or stop_signal_received.load(.acquire)) gateway.stop();
         if (self.gateway_session.len > 0) {
             gateway.session_id = try self.allocator.dupe(u8, self.gateway_session);
             gateway.last_seq = self.committed_seq;
@@ -291,6 +347,7 @@ pub const App = struct {
         self.webhook_server = &server;
         defer self.webhook_server = null;
         defer server.deinit();
+        if (self.stop_requested.load(.acquire) or stop_signal_received.load(.acquire)) try server.stop();
         server.serve() catch |serve_err| {
             server.stop() catch |stop_err| {
                 self.logStopFailure(stop_err);
@@ -702,6 +759,66 @@ fn logErrName(io: Io, prefix: []const u8, err: anyerror) !void {
     try writer.interface.flush();
 }
 
+var stop_signal_received = std.atomic.Value(bool).init(false);
+var old_sigterm: std.posix.Sigaction = undefined;
+var old_sigint: std.posix.Sigaction = undefined;
+var stop_signals_installed = false;
+
+fn onStopSignal(_: std.posix.SIG) callconv(.c) void {
+    stop_signal_received.store(true, .release);
+}
+
+fn installStopSignals() void {
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onStopSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.TERM, &act, &old_sigterm);
+    std.posix.sigaction(.INT, &act, &old_sigint);
+    stop_signals_installed = true;
+}
+
+fn restoreStopSignals() void {
+    if (!stop_signals_installed) return;
+    std.posix.sigaction(.TERM, &old_sigterm, null);
+    std.posix.sigaction(.INT, &old_sigint, null);
+    stop_signals_installed = false;
+}
+
+const StopWatch = struct {
+    app: *App,
+
+    fn loop(watch: *StopWatch) void {
+        var stop_sent = false;
+        while (!watch.app.stop_watch_done.load(.acquire)) {
+            if (stop_signal_received.load(.acquire) and (!stop_sent or watch.app.stop_error != null)) {
+                watch.app.requestStop() catch |err| {
+                    watch.app.stop_error = err;
+                    watch.app.io.sleep(.fromMilliseconds(10), .awake) catch return;
+                    continue;
+                };
+                stop_sent = true;
+            }
+            watch.app.io.sleep(.fromMilliseconds(10), .awake) catch |err| {
+                if (watch.app.stop_error == null) watch.app.stop_error = err;
+                if (stop_signal_received.load(.acquire) and !stop_sent) {
+                    watch.app.requestStop() catch |stop_err| {
+                        watch.app.stop_error = stop_err;
+                    };
+                }
+                return;
+            };
+        }
+    }
+};
+
+fn deinitApp(app: *App) void {
+    app.deinit() catch |err| {
+        std.debug.panic("App.deinit failed: {s}", .{@errorName(err)});
+    };
+}
+
 fn testRuntime(data_dir: []const u8) config.Runtime {
     return .{
         .data_dir = data_dir,
@@ -728,7 +845,7 @@ test "restore fails closed when both snapshots are corrupt" {
     const runtime = testRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(.{
             .kind = .c2c,
             .message_id = "m-help",
@@ -764,14 +881,14 @@ test "duplicate inbound after restart returns the original reply" {
     var first_reply: []u8 = undefined;
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(message);
         try std.testing.expectEqual(@as(u32, 1), app.mock_model.calls);
         first_reply = try std.testing.allocator.dupe(u8, app.mock_qq.sends.items[0].content);
     }
     defer std.testing.allocator.free(first_reply);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try app.handleAndReply(message);
     try std.testing.expectEqual(@as(u32, 0), app.mock_model.calls);
     try std.testing.expectEqual(@as(usize, 0), app.mock_qq.sends.items.len);
@@ -798,10 +915,10 @@ test "crash after intent restores the intent and processes once" {
         app.persist_on_deinit = true;
         try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(message));
         try std.testing.expect(app.intents.items.len >= 1);
-        app.deinit();
+        deinitApp(&app);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expect(app.intents.items.len >= 1);
     try app.handleAndReply(message);
     try std.testing.expectEqual(@as(u32, 1), app.mock_model.calls);
@@ -828,10 +945,10 @@ test "crash before send retries the same msg_seq" {
         try std.testing.expectError(error.SimulatedCrash, app.handleAndReply(message));
         try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
         try std.testing.expectEqual(@as(i32, 1), app.outbox.items.items[0].msg_seq);
-        app.deinit();
+        deinitApp(&app);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expect(app.mock_qq.sends.items.len >= 1);
     try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
 }
@@ -858,10 +975,10 @@ test "crash after send retries the same msg_seq" {
         try std.testing.expectEqual(@as(usize, 1), app.mock_qq.sends.items.len);
         try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
         try std.testing.expectEqual(@as(usize, 1), app.outbox.items.items.len);
-        app.deinit();
+        deinitApp(&app);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expect(app.mock_qq.sends.items.len >= 1);
     try std.testing.expectEqual(@as(i32, 1), app.mock_qq.sends.items[0].msg_seq);
     try app.handleAndReply(message);
@@ -877,7 +994,7 @@ test "truncated segmented log still restores committed chat" {
     const runtime = testRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(.{
             .kind = .c2c,
             .message_id = "m-trunc",
@@ -893,7 +1010,7 @@ test "truncated segmented log still restores committed chat" {
     const end = try file.length(io);
     try file.writePositionalAll(io, "99|commit|torn", end);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expect(app.dedup.lookup(&.{"m-trunc"}) != null);
 }
 
@@ -906,7 +1023,7 @@ test "corrupt current snapshot restores previous committed state" {
     const runtime = testRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(.{
             .kind = .c2c,
             .message_id = "m-prev",
@@ -920,7 +1037,7 @@ test "corrupt current snapshot restores previous committed state" {
     defer std.testing.allocator.free(current);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = current, .data = "corrupt" });
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expect(app.dedup.lookup(&.{"m-prev"}) != null);
 }
 
@@ -945,7 +1062,7 @@ test "restart keeps the committed collection deadline" {
     var deadline_ms: i64 = 0;
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(groupAppMsg("m-dl-start", "g-dl", "host", "/trpg start lantern"));
         try app.handleAndReply(groupAppMsg("m-dl-begin", "g-dl", "host", "/trpg begin"));
         try app.handleAndReply(groupAppMsg("m-dl-act", "g-dl", "host", "look around"));
@@ -955,7 +1072,7 @@ test "restart keeps the committed collection deadline" {
         try std.testing.expect(game.phase == .action_collection);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     const loaded = app.games.getByChannel("group:g-dl", null).?;
     try std.testing.expectEqual(deadline_ms, loaded.deadline_ms);
     try std.testing.expect(loaded.phase == .action_collection);
@@ -971,7 +1088,7 @@ test "expired window waits for the next inbound message" {
     runtime.action_timeout_ms = expire_timeout_ms;
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         app.mock_model.reply = "The lantern answers.";
         try app.handleAndReply(groupAppMsg("m-ex-start", "g-ex", "host", "/trpg start lantern"));
         try app.handleAndReply(groupAppMsg("m-ex-begin", "g-ex", "host", "/trpg begin"));
@@ -981,7 +1098,7 @@ test "expired window waits for the next inbound message" {
     }
     try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     const loaded = app.games.getByChannel("group:g-ex", null).?;
     try std.testing.expect(loaded.phase == .action_collection);
@@ -1008,7 +1125,7 @@ test "restart resumes a committed round that was not narrated" {
     var recorded_roll: u32 = 0;
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         app.mock_model.reply = "The lantern answers.";
         try app.handleAndReply(groupAppMsg("m-rs-start", "g-rs", "host", "/trpg start lantern"));
         try app.handleAndReply(groupAppMsg("m-rs-begin", "g-rs", "host", "/trpg begin"));
@@ -1021,7 +1138,7 @@ test "restart resumes a committed round that was not narrated" {
         try std.testing.expect(recorded_roll >= 1);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     const loaded = app.games.getByChannel("group:g-rs", null).?;
     try std.testing.expectEqual(recorded_roll, loaded.recorded_roll);
@@ -1048,7 +1165,7 @@ test "restart skips a paused pending round" {
     var game_key_len: usize = 0;
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         app.mock_model.reply = "The lantern answers.";
         try app.handleAndReply(groupAppMsg("m-pp-start", "g-pp", "host", "/trpg start lantern"));
         try app.handleAndReply(groupAppMsg("m-pp-begin", "g-pp", "host", "/trpg begin"));
@@ -1063,7 +1180,7 @@ test "restart skips a paused pending round" {
         try app.persistNow();
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     const loaded = app.games.get(game_key[0..game_key_len]).?;
     try std.testing.expect(loaded.paused);
     try std.testing.expect(loaded.committed);
@@ -1078,7 +1195,7 @@ test "start pauses the previous game on that channel" {
     defer std.testing.allocator.free(dir_path);
     const runtime = testRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try app.handleAndReply(groupAppMsg("m-sp-start", "g-sp", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-sp-begin", "g-sp", "host", "/trpg begin"));
     const first = app.games.getByChannel("group:g-sp", null).?;
@@ -1103,7 +1220,7 @@ test "roll on the app path keeps invalid dice distinct from roster errors" {
     defer std.testing.allocator.free(dir_path);
     const runtime = testRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try app.handleAndReply(groupAppMsg("m-ar-start", "g-ar", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ar-bad", "g-ar", "host", "/roll 1d20xyz"));
     try std.testing.expectEqualStrings("invalid dice", app.mock_qq.sends.items[app.mock_qq.sends.items.len - 1].content);
@@ -1127,7 +1244,7 @@ test "failed timeout is retried on a later message" {
     var runtime = testRuntime(dir_path);
     runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-ft-start", "g-ft", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ft-begin", "g-ft", "host", "/trpg begin"));
@@ -1158,7 +1275,7 @@ test "cross-channel switch is rejected" {
     defer std.testing.allocator.free(dir_path);
     const runtime = testRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try app.handleAndReply(groupAppMsg("m-xa-start", "g-xa", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-xb-start", "g-xb", "host", "/trpg start lantern"));
     const other = app.games.getByChannel("group:g-xa", null).?;
@@ -1184,7 +1301,7 @@ test "paused expired collection window stays paused until switched back" {
     var runtime = testRuntime(dir_path);
     runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-pz-start", "g-pz", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-pz-begin", "g-pz", "host", "/trpg begin"));
@@ -1222,7 +1339,7 @@ test "interval 400 sends narration then the command reply" {
     runtime.action_timeout_ms = expire_timeout_ms;
     runtime.outbox_min_interval_ms = 400;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-iv-start", "g-iv", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-iv-begin", "g-iv", "host", "/trpg begin"));
@@ -1260,7 +1377,7 @@ test "journal deliberation without a tab fails restore" {
     const runtime = testRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(.{
             .kind = .c2c,
             .message_id = "m-delib",
@@ -1284,7 +1401,7 @@ test "commit without an event id fails restore" {
     const runtime = testRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(.{
             .kind = .c2c,
             .message_id = "m-commit",
@@ -1307,7 +1424,7 @@ test "gateway send failure keeps the transport running" {
     defer std.testing.allocator.free(dir_path);
     const runtime = productionRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.c2c_message_create);
     defer parsed.deinit();
     app.mock_qq.fail_sends = 1;
@@ -1337,7 +1454,7 @@ test "webhook send failure keeps the transport running" {
     defer std.testing.allocator.free(dir_path);
     const runtime = productionRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     var parsed = try qq_api.parseEvent(std.testing.allocator, qq_api.fixtures.c2c_message_create);
     defer parsed.deinit();
     app.mock_qq.fail_sends = 1;
@@ -1357,7 +1474,7 @@ test "persist failure stops the inbound handler" {
     const blocker = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir", .{dir_path});
     defer std.testing.allocator.free(blocker);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "x" });
     app.runtime.data_dir = blocker;
     app.persist_on_deinit = false;
@@ -1376,7 +1493,7 @@ test "drain sends a leftover reply before the next one" {
     defer std.testing.allocator.free(dir_path);
     const runtime = productionRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_qq.fail_sends = 1;
     try std.testing.expectError(error.SendFailed, app.handleAndReply(.{
         .kind = .c2c,
@@ -1411,7 +1528,7 @@ test "invalid route opens no session and settles nothing" {
     var runtime = productionRuntime(dir_path);
     runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-ir-start", "g-ir", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ir-begin", "g-ir", "host", "/trpg begin"));
@@ -1454,7 +1571,7 @@ test "timeout send failure is not rewritten as internal" {
     var runtime = productionRuntime(dir_path);
     runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-ts-start", "g-ts", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ts-begin", "g-ts", "host", "/trpg begin"));
@@ -1482,7 +1599,7 @@ test "snapshot timers section fails restore" {
     const runtime = productionRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         try app.handleAndReply(.{
             .kind = .c2c,
             .message_id = "m-tm",
@@ -1514,7 +1631,7 @@ test "app resumes pending narration at interval 400" {
     const runtime = productionRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         app.mock_model.reply = "The lantern answers.";
         try app.handleAndReply(groupAppMsg("m-pn-start", "g-pn", "host", "/trpg start lantern"));
         try app.handleAndReply(groupAppMsg("m-pn-begin", "g-pn", "host", "/trpg begin"));
@@ -1525,7 +1642,7 @@ test "app resumes pending narration at interval 400" {
         try std.testing.expect(game.phase == .narration);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     app.mock_model.reply = "The lantern answers.";
     try std.testing.expect(app.mock_qq.sends.items.len == 0);
     try app.handleAndReply(groupAppMsg("m-pn-help", "g-pn", "host", "/help"));
@@ -1562,7 +1679,7 @@ test "durable commit publishes the resume watermark" {
     defer std.testing.allocator.free(dir_path);
     const runtime = testRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     var gateway = testGateway(io);
     defer gateway.deinit();
     try attachTestGateway(&app, &gateway, "sess-wm");
@@ -1589,7 +1706,7 @@ test "restart restores the committed resume watermark" {
     const runtime = testRuntime(dir_path);
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
-        defer app.deinit();
+        defer deinitApp(&app);
         var gateway = testGateway(io);
         defer gateway.deinit();
         try attachTestGateway(&app, &gateway, "sess-rs");
@@ -1604,7 +1721,7 @@ test "restart restores the committed resume watermark" {
         });
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expectEqual(@as(?i64, 11), app.committed_seq);
     try std.testing.expectEqualStrings("sess-rs", app.gateway_session);
     var gateway = live.Gateway{
@@ -1647,10 +1764,10 @@ test "watermark stays put until the dispatch is durable" {
         try std.testing.expect(gateway.committed_seq == null);
         app.gateway = null;
         gateway.deinit();
-        app.deinit();
+        deinitApp(&app);
     }
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     try std.testing.expect(app.committed_seq == null);
 }
 
@@ -1664,7 +1781,7 @@ test "persist failure does not advance the resume watermark" {
     const blocker = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir", .{dir_path});
     defer std.testing.allocator.free(blocker);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     var gateway = testGateway(io);
     defer gateway.deinit();
     try attachTestGateway(&app, &gateway, "sess-pf");
@@ -1693,7 +1810,7 @@ test "gateway handler publishes the fixture dispatch sequence" {
     defer std.testing.allocator.free(dir_path);
     const runtime = testRuntime(dir_path);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
-    defer app.deinit();
+    defer deinitApp(&app);
     var gateway = testGateway(io);
     defer gateway.deinit();
     try attachTestGateway(&app, &gateway, "sess-fix");
@@ -1704,4 +1821,152 @@ test "gateway handler publishes the fixture dispatch sequence" {
     try std.testing.expect(app.handler_error == null);
     try std.testing.expectEqual(@as(?i64, 2), app.committed_seq);
     try std.testing.expectEqual(@as(?i64, 2), gateway.committed_seq);
+}
+
+test "deinit persists a final snapshot" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-deinit-snap",
+            .content = "/help",
+            .user_openid = "u-deinit-snap",
+            .event_id = "e-deinit-snap",
+        });
+        try app.deinit();
+    }
+    const loaded = (try persist.loadValid(io, std.testing.allocator, dir_path)).?;
+    defer std.testing.allocator.free(loaded.bytes);
+    try std.testing.expect(loaded.snapshot.dedup.len > 0);
+}
+
+test "deinit reports a failed final snapshot" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    const blocker = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir", .{dir_path});
+    defer std.testing.allocator.free(blocker);
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "x" });
+    app.runtime.data_dir = blocker;
+    try std.testing.expectError(error.NotDir, app.deinit());
+}
+
+fn testEnviron() std.process.Environ {
+    const Holder = struct {
+        var entries: [1:null]?[*:0]const u8 = .{undefined};
+        const line: [:0]const u8 = "DEEPSEEK_API_KEY=test-model-token";
+    };
+    Holder.entries[0] = Holder.line.ptr;
+    return .{ .block = .{ .slice = &Holder.entries } };
+}
+
+const SignalRunner = struct {
+    app: *App,
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SignalRunner) void {
+        self.app.run() catch |err| {
+            self.err = err;
+        };
+        self.done.store(true, .release);
+    }
+};
+
+fn waitDone(io: Io, flag: *std.atomic.Value(bool)) !void {
+    var spins: usize = 0;
+    while (!flag.load(.acquire)) {
+        if (spins > 400) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+        spins += 1;
+    }
+}
+
+test "SIGTERM stops the webhook runtime and persists a final snapshot" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var runtime = testRuntime(dir_path);
+    runtime.transport = .webhook;
+    runtime.webhook_bind = "127.0.0.1";
+    runtime.webhook_port = 0;
+    runtime.qq_api_base = "http://127.0.0.1";
+    runtime.deepseek_base_url = "http://127.0.0.1";
+    var app = try App.init(std.testing.allocator, io, testEnviron(), runtime, .{
+        .app_id = "test",
+        .app_secret = "test",
+        .deepseek_api_key = "test",
+    });
+    var runner = SignalRunner{ .app = &app };
+    const thread = try std.Thread.spawn(.{}, SignalRunner.run, .{&runner});
+    var spins: usize = 0;
+    while (app.webhook_server == null) {
+        if (spins > 400) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+        spins += 1;
+    }
+    try std.posix.raise(.TERM);
+    try waitDone(io, &runner.done);
+    thread.join();
+    if (runner.err) |err| {
+        app.persist_on_deinit = false;
+        try app.deinit();
+        return err;
+    }
+    try app.deinit();
+    const loaded = (try persist.loadValid(io, std.testing.allocator, dir_path)).?;
+    defer std.testing.allocator.free(loaded.bytes);
+}
+
+test "signal path reports a failed final snapshot" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const blocker = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir", .{dir_path});
+    defer std.testing.allocator.free(blocker);
+    var runtime = testRuntime(dir_path);
+    runtime.transport = .webhook;
+    runtime.webhook_bind = "127.0.0.1";
+    runtime.webhook_port = 0;
+    runtime.qq_api_base = "http://127.0.0.1";
+    runtime.deepseek_base_url = "http://127.0.0.1";
+    var app = try App.init(std.testing.allocator, io, testEnviron(), runtime, .{
+        .app_id = "test",
+        .app_secret = "test",
+        .deepseek_api_key = "test",
+    });
+    var runner = SignalRunner{ .app = &app };
+    const thread = try std.Thread.spawn(.{}, SignalRunner.run, .{&runner});
+    var spins: usize = 0;
+    while (app.webhook_server == null) {
+        if (spins > 400) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+        spins += 1;
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "x" });
+    app.runtime.data_dir = blocker;
+    try std.posix.raise(.TERM);
+    try waitDone(io, &runner.done);
+    thread.join();
+    try std.testing.expect(runner.err != null);
+    app.persist_on_deinit = false;
+    try app.deinit();
 }

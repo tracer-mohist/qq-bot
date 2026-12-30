@@ -60,13 +60,13 @@ test "duplicate inbound after restart does not re-call the model" {
     };
     try first.handleAndReply(message);
     try std.testing.expectEqual(@as(u32, 1), first.mock_model.calls);
-    first.deinit();
+    try first.deinit();
 
     var second = try qq_bot.app.App.initOffline(std.testing.allocator, io, .{
         .data_dir = dir_path,
         .outbox_min_interval_ms = 0,
     });
-    defer second.deinit();
+    defer second.deinit() catch |err| std.debug.panic("App.deinit failed: {s}", .{@errorName(err)});
     try second.handleAndReply(message);
     try std.testing.expectEqual(@as(u32, 0), second.mock_model.calls);
     try std.testing.expectEqual(@as(usize, 0), second.mock_qq.sends.items.len);
@@ -90,13 +90,13 @@ test "crash before send recovers with the same msg_seq" {
         .user_openid = "u-int",
         .event_id = "e-int-seq",
     }));
-    first.deinit();
+    try first.deinit();
 
     var second = try qq_bot.app.App.initOffline(std.testing.allocator, io, .{
         .data_dir = dir_path,
         .outbox_min_interval_ms = 0,
     });
-    defer second.deinit();
+    defer second.deinit() catch |err| std.debug.panic("App.deinit failed: {s}", .{@errorName(err)});
     try std.testing.expect(second.mock_qq.sends.items.len >= 1);
     try std.testing.expectEqual(@as(i32, 1), second.mock_qq.sends.items[0].msg_seq);
 }

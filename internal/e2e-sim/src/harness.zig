@@ -85,7 +85,9 @@ const LiveApp = struct {
     }
 
     fn deinit(self: *LiveApp) void {
-        self.app.deinit();
+        self.app.deinit() catch |err| {
+            std.debug.panic("App.deinit failed: {s}", .{@errorName(err)});
+        };
     }
 };
 
@@ -148,11 +150,13 @@ fn removeSnapshots(io: Io, dir_path: []const u8) !void {
 const Runner = struct {
     app: *qq_bot.app.App,
     err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *Runner) void {
         self.app.run() catch |err| {
             self.err = err;
         };
+        self.done.store(true, .release);
     }
 };
 
@@ -549,4 +553,100 @@ test "restart restores the committed watermark and resumes" {
     try std.testing.expect(harness.qq.resume_session_ok.load(.seq_cst));
     try std.testing.expectEqual(committed, harness.qq.resume_seq.load(.seq_cst));
     if (runner.err) |err| return err;
+}
+
+fn snapshotExists(io: Io, dir_path: []const u8) !bool {
+    var cwd = Io.Dir.cwd();
+    var dir = try cwd.openDir(io, dir_path, .{});
+    defer dir.close(io);
+    dir.access(io, "snapshot.json", .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
+test "SIGTERM stops the websocket runtime and persists a final snapshot" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    try harness.serve();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    var runner = Runner{ .app = &live.app };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    errdefer stopRunner(&harness, &live.app, thread);
+
+    try waitFlag(io, &harness.qq.identified);
+    try std.posix.raise(.TERM);
+    try waitFlag(io, &runner.done);
+    thread.join();
+    if (runner.err) |err| return err;
+    try std.testing.expect(try snapshotExists(io, dir_path));
+}
+
+test "SIGINT stops the websocket runtime and persists a final snapshot" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    try harness.serve();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    defer live.deinit();
+    var runner = Runner{ .app = &live.app };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    errdefer stopRunner(&harness, &live.app, thread);
+
+    try waitFlag(io, &harness.qq.identified);
+    try std.posix.raise(.INT);
+    try waitFlag(io, &runner.done);
+    thread.join();
+    if (runner.err) |err| return err;
+    try std.testing.expect(try snapshotExists(io, dir_path));
+}
+
+test "websocket signal path reports a failed final snapshot" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var harness = try Harness.start(std.testing.allocator, io);
+    defer harness.deinit();
+    try harness.serve();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir_path = try dataDir(&tmp, &dir_buf);
+    const blocker = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir", .{dir_path});
+    defer std.testing.allocator.free(blocker);
+
+    var live = try LiveApp.init(&harness, dir_path);
+    var runner = Runner{ .app = &live.app };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    errdefer stopRunner(&harness, &live.app, thread);
+
+    try waitFlag(io, &harness.qq.identified);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "x" });
+    live.app.runtime.data_dir = blocker;
+    try std.posix.raise(.TERM);
+    try waitFlag(io, &runner.done);
+    thread.join();
+    try std.testing.expect(runner.err != null);
+    live.app.persist_on_deinit = false;
+    live.deinit();
 }

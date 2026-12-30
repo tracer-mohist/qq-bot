@@ -13,8 +13,19 @@ pub fn main(init: std.process.Init) !void {
     defer loaded.deinit();
 
     var runtime_app = try app_mod.App.init(init.gpa, io, init.minimal.environ, loaded.runtime, loaded.secrets);
-    defer runtime_app.deinit();
-    try runtime_app.run();
+    const run_result = runtime_app.run();
+    const deinit_result = runtime_app.deinit();
+    if (run_result) |_| {
+        deinit_result catch |err| {
+            logFail(io, err);
+            return err;
+        };
+    } else |run_err| {
+        deinit_result catch |deinit_err| {
+            logFail(io, deinit_err);
+        };
+        return run_err;
+    }
 }
 
 fn logFail(io: std.Io, err: anyerror) void {

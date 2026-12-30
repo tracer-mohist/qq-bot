@@ -152,7 +152,13 @@ pub const Gateway = struct {
         if (delay > previous_max) self.max_backoff_ms.store(delay, .release);
         self.reconnect_attempt += 1;
         if (delay == 0) return;
-        try self.io.sleep(.fromMilliseconds(delay), .awake);
+        var remaining = delay;
+        while (remaining > 0) {
+            if (self.stop_flag.load(.acquire)) return;
+            const slice = @min(remaining, 50);
+            try self.io.sleep(.fromMilliseconds(slice), .awake);
+            remaining -= slice;
+        }
     }
 
     fn markHealthySession(self: *Gateway) void {
