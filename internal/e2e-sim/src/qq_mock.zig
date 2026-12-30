@@ -380,16 +380,14 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
             try mock.writeWs(ws, "{\"op\":11}", .text);
         },
         2 => {
-            mock.identified.store(true, .seq_cst);
             const ready = try std.fmt.allocPrint(mock.allocator,
                 \\{{"op":0,"s":{d},"t":"READY","d":{{"version":1,"session_id":"{s}","user":{{"id":"bot","username":"e2e"}},"shard":[0,1]}}}}
             , .{ mock.nextSeq(), mock.session_id });
             defer mock.allocator.free(ready);
             try mock.writeWs(ws, ready, .text);
+            mock.identified.store(true, .seq_cst);
         },
         6 => {
-            mock.resumed.store(true, .seq_cst);
-            mock.identified.store(true, .seq_cst);
             if (parsed.value.d) |data| {
                 if (data == .object) {
                     if (data.object.get("seq")) |seq_val| {
@@ -403,6 +401,8 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
                 }
             }
             try mock.writeWs(ws, "{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}", .text);
+            mock.resumed.store(true, .seq_cst);
+            mock.identified.store(true, .seq_cst);
         },
         else => {},
     }
