@@ -362,6 +362,7 @@ pub const App = struct {
                 .skip_handler = onGatewaySkip,
                 .handler_ctx = self,
                 .reconnect_backoff_ms = self.runtime.reconnect_backoff_ms,
+                .gateway_fetch_min_interval_ms = self.runtime.gateway_fetch_min_interval_ms,
             },
         };
         defer gateway.deinit();

@@ -11,6 +11,7 @@
     .shard_count = 1,
     .max_session_turns = 12,
     .reconnect_backoff_ms = 1000,
+    .gateway_fetch_min_interval_ms = 32000,
     .log_message_bodies = false,
     .data_dir = "var/qq-bot",
     .action_timeout_ms = 60000,
