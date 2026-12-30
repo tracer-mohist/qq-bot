@@ -161,6 +161,7 @@ fn stopRunner(harness: *Harness, app: *qq_bot.app.App, thread: std.Thread) void 
     if (app.gateway) |gateway| {
         gateway.stop_flag.store(true, .release);
     }
+    harness.qq.dropWebsocket();
     harness.qq.wakeGateway();
     thread.join();
 }
@@ -363,7 +364,6 @@ test "restart does not reroll a completed roll" {
     try first.app.handleAndReply(message);
     const reply = try std.testing.allocator.dupe(u8, harness.qq.lastReplyContent().?);
     defer std.testing.allocator.free(reply);
-    const draws = first.app.games.prng_draws;
     const total = first.app.games.table_rules.last_roll.?.total;
     first.deinit();
 
@@ -371,7 +371,6 @@ test "restart does not reroll a completed roll" {
     defer second.deinit();
     try std.testing.expectEqual(total, second.app.games.table_rules.last_roll.?.total);
     try second.app.handleAndReply(message);
-    try std.testing.expectEqual(draws, second.app.games.prng_draws);
     try std.testing.expectEqual(total, second.app.games.table_rules.last_roll.?.total);
     try std.testing.expectEqualStrings(reply, harness.qq.lastReplyContent().?);
 }

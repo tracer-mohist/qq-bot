@@ -1,19 +1,15 @@
-//! Live adapters from `packages/trpg-core`, `packages/scenario-pack`,
-//! and `packages/narrative-engine` onto application ports.
+//! Live adapters from `packages/scenario-pack` and
+//! `packages/narrative-engine` onto application ports.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ports = @import("../ports.zig");
-const trpg_core = @import("trpg_core");
 const scenario_pack = @import("scenario_pack");
 const narrative_engine = @import("narrative_engine");
 
 pub const Live = struct {
-    rng: trpg_core.Rng = trpg_core.Rng.init(1),
-
     pub fn engines(self: *Live) ports.Engines {
         return .{
-            .trpg = .{ .ptr = self, .rollFn = roll },
             .scenarios = .{
                 .ptr = self,
                 .startSceneFn = startScene,
@@ -38,15 +34,6 @@ fn startScene(_: *anyopaque, scenario_id: []const u8) ?[]const u8 {
     return scenario.start_scene;
 }
 
-fn roll(ptr: *anyopaque, allocator: Allocator, expr: []const u8) Allocator.Error![]u8 {
-    const self: *Live = @ptrCast(@alignCast(ptr));
-    const source = if (std.mem.trim(u8, expr, " \t").len == 0) "1d20" else expr;
-    const rolled = trpg_core.rollDice(&self.rng, source) catch {
-        return std.fmt.allocPrint(allocator, "invalid dice", .{});
-    };
-    return std.fmt.allocPrint(allocator, "{s}={d}", .{ source, rolled.total });
-}
-
 fn advance(_: *anyopaque, allocator: Allocator, request: ports.NarrativeRequest) Allocator.Error!ports.NarrativeResult {
     const scenario = scenario_pack.scenarioByName(canonicalScenario(request.scenario_id)) orelse {
         return .{
@@ -58,19 +45,19 @@ fn advance(_: *anyopaque, allocator: Allocator, request: ports.NarrativeRequest)
     const location = scenario_pack.lookupLocation(scenario.id, next, .public);
     const scene_text = if (location) |view| view.body else scenario.summary;
 
-    var session = openSession(allocator, scenario, request.scene_id) catch {
-        const reply = if (request.last_roll.len > 0)
-            try std.fmt.allocPrint(allocator, "[{s}] {s} ({s})", .{ next, scene_text, request.last_roll })
-        else
-            try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ next, scene_text });
-        return .{ .scene_id = try allocator.dupe(u8, next), .reply = reply };
+    var session = openSession(allocator, scenario, request.scene_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const reply = if (request.last_roll.len > 0)
+                try std.fmt.allocPrint(allocator, "[{s}] {s} ({s})", .{ next, scene_text, request.last_roll })
+            else
+                try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ next, scene_text });
+            return .{ .scene_id = try allocator.dupe(u8, next), .reply = reply };
+        },
     };
     defer session.deinit();
 
-    var trace = narrative_engine.deliberation.run(&session, allocator, .{ .world = .{ .location = .{ .id = next } } }) catch null;
-    defer if (trace) |*value| value.deinit(allocator);
-
-    const narrated = narrative_engine.fallbackNarration(&session, allocator) catch try allocator.dupe(u8, scene_text);
+    const narrated = try narrative_engine.fallbackNarration(&session, allocator);
     defer allocator.free(narrated);
     const reply = if (request.last_roll.len > 0)
         try std.fmt.allocPrint(allocator, "[{s}] {s} ({s})", .{ next, narrated, request.last_roll })
@@ -140,15 +127,12 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-test "scenario pack start and trpg-core dice" {
+test "scenario pack start is available to the live adapter" {
     var live = Live{};
     const engines = live.engines();
     try std.testing.expect(engines.scenarios.known("lantern"));
     try std.testing.expect(engines.scenarios.known("lantern-watch"));
     try std.testing.expectEqualStrings("gate", engines.scenarios.startScene("lantern").?);
-    const rolled = try engines.trpg.roll(std.testing.allocator, "2d6");
-    defer std.testing.allocator.free(rolled);
-    try std.testing.expect(std.mem.startsWith(u8, rolled, "2d6="));
 }
 
 test "narrative advances from the gate" {

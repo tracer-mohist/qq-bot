@@ -1,4 +1,4 @@
-//! Atomic persistence of session, table, PRNG, dedupe, and outbox state.
+//! Atomic persistence of session, table, dedupe, and outbox state.
 //!
 //! Snapshots are the load image. The previous snapshot is kept until the new
 //! one verifies. Corrupt current snapshots fall back to the previous image.
@@ -10,8 +10,6 @@ const Allocator = std.mem.Allocator;
 pub const Error = error{CorruptSnapshot} || Allocator.Error;
 
 pub const Snapshot = struct {
-    prng_seed: u64 = 1,
-    prng_draws: u64 = 0,
     dedup: []const u8 = "",
     sessions: []const u8 = "",
     games: []const u8 = "",
@@ -21,7 +19,6 @@ pub const Snapshot = struct {
     log_seq: u64 = 0,
     channels: []const u8 = "",
     history: []const u8 = "",
-    timers: []const u8 = "",
     intents: []const u8 = "",
     deliberation: []const u8 = "",
     tools: []const u8 = "",
@@ -53,7 +50,10 @@ pub fn saveAtomic(io: Io, dir_path: []const u8, bytes: []const u8) !void {
     const written = try dir.readFileAlloc(io, "snapshot.json", std.heap.page_allocator, .limited(4 * 1024 * 1024));
     defer std.heap.page_allocator.free(written);
     _ = decodeSnapshot(written) catch {
-        dir.copyFile("snapshot.prev", dir, "snapshot.json", io, .{ .replace = true }) catch {};
+        dir.copyFile("snapshot.prev", dir, "snapshot.json", io, .{ .replace = true }) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
         return error.CorruptSnapshot;
     };
 }
@@ -123,9 +123,7 @@ pub fn loadValid(io: Io, allocator: Allocator, dir_path: []const u8) !?Loaded {
 pub fn encodeSnapshot(allocator: Allocator, snapshot: Snapshot) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.print(allocator, "seed {d}\ndraws {d}\nseq {d}\nlogseq {d}\n", .{
-        snapshot.prng_seed,
-        snapshot.prng_draws,
+    try out.print(allocator, "seq {d}\nlogseq {d}\n", .{
         snapshot.gateway_seq,
         snapshot.log_seq,
     });
@@ -136,7 +134,6 @@ pub fn encodeSnapshot(allocator: Allocator, snapshot: Snapshot) Allocator.Error!
     try appendSection(allocator, &out, "outbox", snapshot.outbox);
     try appendSection(allocator, &out, "channels", snapshot.channels);
     try appendSection(allocator, &out, "history", snapshot.history);
-    try appendSection(allocator, &out, "timers", snapshot.timers);
     try appendSection(allocator, &out, "intents", snapshot.intents);
     try appendSection(allocator, &out, "deliberation", snapshot.deliberation);
     try appendSection(allocator, &out, "tools", snapshot.tools);
@@ -146,12 +143,8 @@ pub fn encodeSnapshot(allocator: Allocator, snapshot: Snapshot) Allocator.Error!
 pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     var snapshot = Snapshot{};
     var offset: usize = 0;
-    snapshot.prng_seed = try parseHeader(bytes, &offset, "seed ");
-    snapshot.prng_draws = try parseHeader(bytes, &offset, "draws ");
     snapshot.gateway_seq = @intCast(try parseHeader(bytes, &offset, "seq "));
-    if (std.mem.startsWith(u8, bytes[offset..], "logseq ")) {
-        snapshot.log_seq = try parseHeader(bytes, &offset, "logseq ");
-    }
+    snapshot.log_seq = try parseHeader(bytes, &offset, "logseq ");
     snapshot.gateway_session = try parseSection(bytes, &offset, "gateway");
     snapshot.dedup = try parseSection(bytes, &offset, "dedup");
     snapshot.sessions = try parseSection(bytes, &offset, "sessions");
@@ -159,7 +152,6 @@ pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     snapshot.outbox = try parseSection(bytes, &offset, "outbox");
     snapshot.channels = try parseSection(bytes, &offset, "channels");
     snapshot.history = try parseSection(bytes, &offset, "history");
-    snapshot.timers = try parseSection(bytes, &offset, "timers");
     snapshot.intents = try parseSection(bytes, &offset, "intents");
     if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[deliberation ")) {
         snapshot.deliberation = try parseSection(bytes, &offset, "deliberation");
@@ -167,6 +159,8 @@ pub fn decodeSnapshot(bytes: []const u8) Error!Snapshot {
     if (offset < bytes.len and std.mem.startsWith(u8, bytes[offset..], "[tools ")) {
         snapshot.tools = try parseSection(bytes, &offset, "tools");
     }
+    while (offset < bytes.len and (bytes[offset] == '\n' or bytes[offset] == '\r')) offset += 1;
+    if (offset < bytes.len) return error.CorruptSnapshot;
     return snapshot;
 }
 
@@ -255,7 +249,7 @@ test "atomic save then load round-trips" {
     defer tmp.cleanup();
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
-    const encoded = try encodeSnapshot(std.testing.allocator, .{ .prng_seed = 1, .sessions = "S c2c:u\n" });
+    const encoded = try encodeSnapshot(std.testing.allocator, .{ .sessions = "S c2c:u\n" });
     defer std.testing.allocator.free(encoded);
     try saveAtomic(io, dir_path, encoded);
     try appendJournal(io, dir_path, "commit m1");
@@ -321,4 +315,22 @@ test "truncated journal tail is dropped" {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("commit m1\n", bytes);
+}
+
+test "snapshot seed header is rejected" {
+    const encoded = try encodeSnapshot(std.testing.allocator, .{ .sessions = "S c2c:u\n" });
+    defer std.testing.allocator.free(encoded);
+    const with_seed = try std.fmt.allocPrint(std.testing.allocator, "seed 1\n{s}", .{encoded});
+    defer std.testing.allocator.free(with_seed);
+    try std.testing.expectError(error.CorruptSnapshot, decodeSnapshot(with_seed));
+}
+
+test "snapshot timers section is rejected" {
+    const encoded = try encodeSnapshot(std.testing.allocator, .{ .sessions = "S c2c:u\n" });
+    defer std.testing.allocator.free(encoded);
+    const marker = "[intents ";
+    const at = std.mem.indexOf(u8, encoded, marker) orelse return error.TestUnexpectedResult;
+    const with_timers = try std.fmt.allocPrint(std.testing.allocator, "{s}[timers 0]\n\n{s}", .{ encoded[0..at], encoded[at..] });
+    defer std.testing.allocator.free(with_timers);
+    try std.testing.expectError(error.CorruptSnapshot, decodeSnapshot(with_timers));
 }
