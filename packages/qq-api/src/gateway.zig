@@ -870,7 +870,10 @@ const MockGateway = struct {
 
 fn mockGatewayServe(state: *MockGateway) void {
     while (!state.stop.load(.acquire)) {
-        const stream = state.server.accept(state.io) catch return;
+        const stream = state.server.accept(state.io) catch |err| {
+            if (!state.stop.load(.acquire) and state.serve_error == null) state.serve_error = err;
+            return;
+        };
         handleMockGateway(state, stream) catch |err| {
             if (!state.stop.load(.acquire)) state.serve_error = err;
         };
@@ -938,8 +941,14 @@ test "local gateway mock identify and dispatch" {
     defer {
         state.stop.store(true, .release);
         if (std.Io.net.IpAddress.parseIp4("127.0.0.1", port)) |wake| {
-            if (wake.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
+            if (wake.connect(io, .{ .mode = .stream })) |stream| {
+                stream.close(io);
+            } else |err| {
+                if (state.serve_error == null) state.serve_error = err;
+            }
+        } else |err| {
+            if (state.serve_error == null) state.serve_error = err;
+        }
         thread.join();
         if (state.serve_error) |err| {
             std.debug.print("identify mock handler failed: {s}\n", .{@errorName(err)});
@@ -1014,7 +1023,10 @@ const ResumeMock = struct {
 
 fn resumeMockServe(state: *ResumeMock) void {
     while (!state.stop.load(.acquire)) {
-        const stream = state.server.accept(state.io) catch return;
+        const stream = state.server.accept(state.io) catch |err| {
+            if (!state.stop.load(.acquire) and state.serve_error == null) state.serve_error = err;
+            return;
+        };
         handleResumeMock(state, stream) catch |err| {
             if (!state.stop.load(.acquire)) state.serve_error = err;
         };
@@ -1127,8 +1139,14 @@ fn startResumeMock(state: *ResumeMock) !u16 {
 fn stopResumeMock(state: *ResumeMock, thread: std.Thread) void {
     state.stop.store(true, .release);
     if (std.Io.net.IpAddress.parseIp4("127.0.0.1", state.port)) |wake| {
-        if (wake.connect(state.io, .{ .mode = .stream })) |stream| stream.close(state.io) else |_| {}
-    } else |_| {}
+        if (wake.connect(state.io, .{ .mode = .stream })) |stream| {
+            stream.close(state.io);
+        } else |err| {
+            if (state.serve_error == null) state.serve_error = err;
+        }
+    } else |err| {
+        if (state.serve_error == null) state.serve_error = err;
+    }
     thread.join();
     if (state.serve_error) |err| {
         std.debug.print("resume mock handler failed: {s}\n", .{@errorName(err)});

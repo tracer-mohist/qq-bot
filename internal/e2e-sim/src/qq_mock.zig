@@ -43,7 +43,6 @@ pub const Mock = struct {
     ws_stream: ?Io.net.Stream = null,
     replies: std.ArrayList(Reply) = .empty,
     seen_auth: std.atomic.Value(bool) = .init(false),
-    heartbeat_acks: std.atomic.Value(u32) = .init(0),
     wake_requested: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(std.Thread) = .empty,
     serve_error: ?anyerror = null,
@@ -413,7 +412,6 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
 
     switch (parsed.value.op) {
         1 => {
-            _ = mock.heartbeat_acks.fetchAdd(1, .seq_cst);
             try ws.writeMessage("{\"op\":11}", .text);
         },
         2 => {

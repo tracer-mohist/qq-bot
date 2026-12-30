@@ -53,8 +53,8 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, config: Config, req: Req
         }
     }
 
-    var payload = event.parsePayload(allocator, req.body) catch {
-        log.warn("webhook payload parse failed", .{});
+    var payload = event.parsePayload(allocator, req.body) catch |err| {
+        log.warn("webhook payload parse failed: {s}", .{@errorName(err)});
         return jsonResponse(allocator, .bad_request, "{\"error\":\"invalid_payload\"}");
     };
     defer payload.deinit();
@@ -84,7 +84,8 @@ fn verifyRequest(allocator: std.mem.Allocator, io: std.Io, config: Config, req: 
 }
 
 fn handleValidation(allocator: std.mem.Allocator, config: Config, payload: event.ParsedPayload) !Response {
-    const parsed = event.parseValidation(payload.arena.allocator(), payload.payload.d) catch {
+    const parsed = event.parseValidation(payload.arena.allocator(), payload.payload.d) catch |err| {
+        log.warn("webhook validation parse failed: {s}", .{@errorName(err)});
         return jsonResponse(allocator, .bad_request, "{\"error\":\"invalid_validation\"}");
     };
     var hex: [sign.signature_hex_length]u8 = undefined;
@@ -116,8 +117,8 @@ fn handleDispatch(
     payload: event.ParsedPayload,
     raw: []const u8,
 ) !Response {
-    var parsed_event = event.parseEvent(allocator, raw) catch {
-        log.warn("dispatch parse failed", .{});
+    var parsed_event = event.parseEvent(allocator, raw) catch |err| {
+        log.warn("dispatch parse failed: {s}", .{@errorName(err)});
         return jsonResponse(allocator, .ok, "{\"op\":12,\"d\":1}");
     };
     defer parsed_event.deinit();
@@ -146,6 +147,7 @@ pub const Server = struct {
     net: std.Io.net.Server,
     stop_flag: std.atomic.Value(bool) = .init(false),
     listen_open: std.atomic.Value(bool) = .init(true),
+    serve_error: ?anyerror = null,
 
     pub fn listen(allocator: std.mem.Allocator, io: std.Io, config: Config, address: []const u8, listen_port: u16) !Server {
         const addr = try std.Io.net.IpAddress.parseIp4(address, listen_port);
@@ -161,13 +163,10 @@ pub const Server = struct {
         return self.net.socket.address.getPort();
     }
 
-    pub fn stop(self: *Server) void {
+    pub fn stop(self: *Server) !void {
         self.stop_flag.store(true, .release);
         if (!self.listen_open.load(.acquire)) return;
-        const stream = self.net.socket.address.connect(self.io, .{ .mode = .stream }) catch |err| {
-            log.warn("webhook stop wake failed: {s}", .{@errorName(err)});
-            return;
-        };
+        const stream = try self.net.socket.address.connect(self.io, .{ .mode = .stream });
         stream.close(self.io);
     }
 
@@ -176,21 +175,24 @@ pub const Server = struct {
         self.net.deinit(self.io);
     }
 
-    pub fn serve(self: *Server) void {
+    pub fn serve(self: *Server) !void {
         while (!self.stop_flag.load(.acquire)) {
             const stream = self.net.accept(self.io) catch |err| {
                 if (self.stop_flag.load(.acquire)) return;
-                log.warn("webhook accept failed: {s}", .{@errorName(err)});
-                return;
+                return err;
             };
             if (self.stop_flag.load(.acquire)) {
                 stream.close(self.io);
                 return;
             }
-            self.handleStream(stream) catch |err| {
-                log.warn("webhook connection failed: {s}", .{@errorName(err)});
-            };
+            try self.handleStream(stream);
         }
+    }
+
+    fn serveOnThread(self: *Server) void {
+        self.serve() catch |err| {
+            if (!self.stop_flag.load(.acquire)) self.serve_error = err;
+        };
     }
 
     fn handleStream(self: *Server, stream: std.Io.net.Stream) !void {
@@ -248,9 +250,12 @@ pub const Server = struct {
 
             var body_buf: [4096]u8 = undefined;
             const body_reader = try request.readerExpectContinue(&body_buf);
-            const body = body_reader.allocRemaining(self.allocator, .limited(max_body_bytes)) catch {
-                try request.respond("payload too large", .{ .status = .payload_too_large, .keep_alive = false });
-                return;
+            const body = body_reader.allocRemaining(self.allocator, .limited(max_body_bytes)) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    try request.respond("payload too large", .{ .status = .payload_too_large, .keep_alive = false });
+                    return;
+                },
+                else => return err,
             };
             defer self.allocator.free(body);
 
@@ -260,8 +265,18 @@ pub const Server = struct {
                 .app_id = app_id,
                 .body = body,
             }) catch |err| blk: {
-                log.warn("webhook handler error: {s}", .{@errorName(err)});
-                break :blk try jsonResponse(self.allocator, .unauthorized, "{\"error\":\"invalid_signature\"}");
+                switch (err) {
+                    error.MissingSignature,
+                    error.SignatureRejected,
+                    error.InvalidSignatureLength,
+                    error.InvalidTimestamp,
+                    error.TimestampSkew,
+                    => {
+                        log.warn("webhook handler error: {s}", .{@errorName(err)});
+                        break :blk try jsonResponse(self.allocator, .unauthorized, "{\"error\":\"invalid_signature\"}");
+                    },
+                    else => return err,
+                }
             };
             defer response.deinit(self.allocator);
 
@@ -572,11 +587,18 @@ test "http server accepts a signed dispatch" {
         .max_skew_seconds = 0,
     }, "127.0.0.1", 0);
     const bound = server.port();
-    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
     defer {
-        server.stop();
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
         thread.join();
         server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -616,11 +638,18 @@ test "http server rejects a bad signature" {
         .max_skew_seconds = 0,
     }, "127.0.0.1", 0);
     const bound = server.port();
-    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
     defer {
-        server.stop();
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
         thread.join();
         server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -654,11 +683,18 @@ test "http server rejects duplicate signature headers" {
         .max_skew_seconds = 0,
     }, "127.0.0.1", 0);
     const bound = server.port();
-    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.serveOnThread, .{&server});
     defer {
-        server.stop();
+        server.stop() catch |err| {
+            std.debug.print("webhook stop failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        };
         thread.join();
         server.deinit();
+        if (server.serve_error) |err| {
+            std.debug.print("webhook serve failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";

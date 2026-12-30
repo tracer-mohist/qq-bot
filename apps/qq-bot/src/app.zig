@@ -291,8 +291,10 @@ pub const App = struct {
         self.webhook_server = &server;
         defer self.webhook_server = null;
         defer server.deinit();
-        defer server.stop();
-        server.serve();
+        defer server.stop() catch |err| {
+            if (self.handler_error == null) self.handler_error = err;
+        };
+        try server.serve();
         if (self.handler_error) |err| {
             try logErrName(self.io, "handler stopped", err);
             return err;
@@ -336,13 +338,17 @@ pub const App = struct {
         logErrName(self.io, "reply failed", err) catch |log_err| {
             self.handler_error = log_err;
             if (self.gateway) |gateway| gateway.stop();
-            if (self.webhook_server) |server| server.stop();
+            if (self.webhook_server) |server| server.stop() catch |stop_err| {
+                self.handler_error = stop_err;
+            };
             return true;
         };
         if (err != error.OutOfMemory and !self.persist_failed) return false;
         self.handler_error = err;
         if (self.gateway) |gateway| gateway.stop();
-        if (self.webhook_server) |server| server.stop();
+        if (self.webhook_server) |server| server.stop() catch |stop_err| {
+            self.handler_error = stop_err;
+        };
         return true;
     }
 
