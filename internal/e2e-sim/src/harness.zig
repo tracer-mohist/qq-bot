@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const Io = std.Io;
-const clock_mod = @import("clock.zig");
 const net = @import("net.zig");
 const qq_mock = @import("qq_mock.zig");
 const deepseek_mock = @import("deepseek_mock.zig");
@@ -12,7 +11,6 @@ const qq_api = @import("qq_api");
 pub const Harness = struct {
     allocator: std.mem.Allocator,
     io: Io,
-    clock: clock_mod.Clock = .{},
     qq: qq_mock.Mock,
     deepseek: deepseek_mock.Mock,
     qq_base: []u8 = &.{},

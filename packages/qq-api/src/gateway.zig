@@ -79,6 +79,7 @@ pub const Gateway = struct {
     last_backoff_ms: std.atomic.Value(u32) = .init(0),
     max_backoff_ms: std.atomic.Value(u32) = .init(0),
     stop_flag: std.atomic.Value(bool) = .init(false),
+    shutdown_error: ?anyerror = null,
     write_mutex: std.Io.Mutex = .init,
     socket_mutex: std.Io.Mutex = .init,
     socket: ?*Socket = null,
@@ -115,13 +116,18 @@ pub const Gateway = struct {
         self.stop_flag.store(true, .release);
         self.socket_mutex.lockUncancelable(self.io);
         defer self.socket_mutex.unlock(self.io);
-        if (self.socket) |sock| sock.shutdown();
+        if (self.socket) |sock| {
+            sock.shutdown() catch |err| {
+                self.shutdown_error = err;
+            };
+        }
     }
 
     pub fn run(self: *Gateway) !void {
         while (!self.stop_flag.load(.acquire)) {
             self.runOnce() catch |err| {
                 log.warn("gateway session ended: {s}", .{@errorName(err)});
+                if (self.shutdown_error) |shutdown_err| return shutdown_err;
                 if (self.stop_flag.load(.acquire)) return;
                 switch (err) {
                     error.GatewayStopped, error.GatewayFatal => return err,
@@ -130,8 +136,10 @@ pub const Gateway = struct {
                 try self.sleepReconnectBackoff();
                 continue;
             };
+            if (self.shutdown_error) |shutdown_err| return shutdown_err;
             return;
         }
+        if (self.shutdown_error) |shutdown_err| return shutdown_err;
     }
 
     fn sleepReconnectBackoff(self: *Gateway) !void {
@@ -152,7 +160,11 @@ pub const Gateway = struct {
         self.socket_mutex.lockUncancelable(self.io);
         defer self.socket_mutex.unlock(self.io);
         self.socket = sock;
-        if (self.stop_flag.load(.acquire)) sock.shutdown();
+        if (self.stop_flag.load(.acquire)) {
+            sock.shutdown() catch |err| {
+                self.shutdown_error = err;
+            };
+        }
     }
 
     fn releaseSocket(self: *Gateway, sock: *Socket) void {
@@ -196,11 +208,23 @@ pub const Gateway = struct {
 
         var hb_state = HeartbeatState{ .gateway = self, .socket = sock };
         const hb_thread = try std.Thread.spawn(.{}, heartbeatLoop, .{&hb_state});
+        var heartbeat_joined = false;
         defer {
-            hb_state.stop.store(true, .release);
-            hb_thread.join();
+            if (!heartbeat_joined) {
+                hb_state.stop.store(true, .release);
+                hb_thread.join();
+            }
         }
 
+        const session_result = self.readSession(sock);
+        hb_state.stop.store(true, .release);
+        hb_thread.join();
+        heartbeat_joined = true;
+        if (hb_state.failure) |err| return err;
+        try session_result;
+    }
+
+    fn readSession(self: *Gateway, sock: *Socket) !void {
         while (!self.stop_flag.load(.acquire)) {
             const text = try self.readGatewayText(sock);
             defer self.allocator.free(text);
@@ -251,7 +275,7 @@ pub const Gateway = struct {
     }
 
     fn handleDispatch(self: *Gateway, raw: []const u8, parsed: event.ParsedPayload) !void {
-        const type_name = parsed.payload.t orelse return;
+        const type_name = parsed.payload.t orelse return error.MissingEventType;
         if (std.mem.eql(u8, type_name, "READY")) {
             const ready = try std.json.parseFromValueLeaky(Ready, parsed.arena.allocator(), parsed.payload.d, .{
                 .ignore_unknown_fields = true,
@@ -284,16 +308,31 @@ const HeartbeatState = struct {
     gateway: *Gateway,
     socket: *Socket,
     stop: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
 };
 
+fn heartbeatStopped(state: *const HeartbeatState) bool {
+    return state.stop.load(.acquire) or state.gateway.stop_flag.load(.acquire);
+}
+
 fn heartbeatLoop(state: *HeartbeatState) void {
+    heartbeatLoopOnce(state) catch |err| {
+        if (heartbeatStopped(state)) return;
+        state.failure = err;
+        state.socket.shutdown() catch |shutdown_err| {
+            log.warn("heartbeat shutdown failed: {s}", .{@errorName(shutdown_err)});
+        };
+    };
+}
+
+fn heartbeatLoopOnce(state: *HeartbeatState) !void {
     const interval_ms: i64 = @intCast(state.gateway.heartbeat_interval_ms);
-    while (!state.stop.load(.acquire) and !state.gateway.stop_flag.load(.acquire)) {
-        state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake) catch return;
-        if (state.stop.load(.acquire) or state.gateway.stop_flag.load(.acquire)) return;
-        const beat = encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq) catch return;
+    while (!heartbeatStopped(state)) {
+        try state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake);
+        if (heartbeatStopped(state)) return;
+        const beat = try encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq);
         defer state.gateway.allocator.free(beat);
-        state.gateway.writeText(state.socket, beat) catch return;
+        try state.gateway.writeText(state.socket, beat);
     }
 }
 
@@ -539,13 +578,15 @@ const Socket = struct {
         }
     }
 
-    fn shutdown(self: *Socket) void {
+    fn shutdown(self: *Socket) !void {
         if (self.stopped.swap(true, .acq_rel)) return;
-        self.stream.shutdown(self.io, .both) catch {};
+        try self.stream.shutdown(self.io, .both);
     }
 
     fn close(self: *Socket) void {
-        self.shutdown();
+        self.shutdown() catch |err| {
+            log.warn("gateway socket shutdown failed: {s}", .{@errorName(err)});
+        };
         self.stream.close(self.io);
         self.ca_bundle.deinit(self.allocator);
         self.freeBuffers();
@@ -694,6 +735,15 @@ test "malformed dispatch is returned instead of dropped" {
     );
 }
 
+test "dispatch without an event type is returned instead of dropped" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try std.testing.expectError(
+        error.MissingEventType,
+        gw.handlePayload(null, "{\"op\":0,\"s\":1,\"d\":{\"id\":\"m1\"}}"),
+    );
+}
+
 test "reconnect opcode keeps session for resume" {
     var gw = testGateway();
     defer gw.deinit();
@@ -780,14 +830,21 @@ const MockGateway = struct {
     stop: std.atomic.Value(bool) = .init(false),
     saw_identify: std.atomic.Value(bool) = .init(false),
     saw_heartbeat: std.atomic.Value(bool) = .init(false),
+    serve_error: ?anyerror = null,
 };
 
 fn mockGatewayServe(state: *MockGateway) void {
     while (!state.stop.load(.acquire)) {
         const stream = state.server.accept(state.io) catch return;
-        handleMockGateway(state, stream) catch {};
+        handleMockGateway(state, stream) catch |err| {
+            if (!state.stop.load(.acquire)) state.serve_error = err;
+        };
         stream.close(state.io);
     }
+}
+
+fn peerClosed(err: anyerror) bool {
+    return err == error.EndOfStream or err == error.ConnectionResetByPeer or err == error.BrokenPipe;
 }
 
 fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
@@ -796,7 +853,10 @@ fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
     var reader = stream.reader(state.io, &recv_buf);
     var writer = stream.writer(state.io, &send_buf);
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = try http_server.receiveHead();
+    var request = http_server.receiveHead() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
     if (std.mem.eql(u8, request.head.target, "/gateway")) {
         try request.respond("{\"url\":\"ws://127.0.0.1/unused\"}", .{
             .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
@@ -813,14 +873,20 @@ fn handleMockGateway(state: *MockGateway, stream: std.Io.net.Stream) !void {
     try ws.flush();
     try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":200}}", .text);
 
-    const identify = try ws.readSmallMessage();
+    const identify = ws.readSmallMessage() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
     if (std.mem.indexOf(u8, identify.data, "\"op\":2") != null) state.saw_identify.store(true, .release);
     try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
     try ws.writeMessage("{\"id\":\"e1\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hi\",\"author\":{\"user_openid\":\"U\"}}}", .text);
     try ws.writeMessage("{\"id\":\"e2\",\"op\":0,\"s\":3,\"t\":\"GROUP_AT_MESSAGE_CREATE\",\"d\":{\"id\":\"m2\",\"content\":\"yo\",\"group_openid\":\"G\",\"author\":{\"member_openid\":\"M\"}}}", .text);
 
-    const maybe_hb = ws.readSmallMessage() catch return;
-    if (std.mem.indexOf(u8, maybe_hb.data, "\"op\":1") != null) {
+    const heartbeat = ws.readSmallMessage() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
+    if (std.mem.indexOf(u8, heartbeat.data, "\"op\":1") != null) {
         state.saw_heartbeat.store(true, .release);
         try ws.writeMessage("{\"op\":11}", .text);
     }
@@ -840,6 +906,10 @@ test "local gateway mock identify and dispatch" {
             if (wake.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
         } else |_| {}
         thread.join();
+        if (state.serve_error) |err| {
+            std.debug.print("identify mock handler failed: {s}\n", .{@errorName(err)});
+            unreachable;
+        }
     }
 
     var url_buf: [64]u8 = undefined;
@@ -874,6 +944,14 @@ test "local gateway mock identify and dispatch" {
     defer group_event.deinit();
     try std.testing.expect(group_event.event == .group_at_message_create);
     try std.testing.expect(state.saw_identify.load(.acquire));
+
+    const beat = try encodeHeartbeat(std.testing.allocator, 3);
+    defer std.testing.allocator.free(beat);
+    try sock.writeText(io, beat);
+    const ack = try sock.readText(std.testing.allocator);
+    defer std.testing.allocator.free(ack);
+    try std.testing.expect(std.mem.indexOf(u8, ack, "\"op\":11") != null);
+    try std.testing.expect(state.saw_heartbeat.load(.acquire));
 }
 
 const ResumeScenario = enum {
@@ -896,12 +974,15 @@ const ResumeMock = struct {
     saw_resume: std.atomic.Value(bool) = .init(false),
     resume_has_session: std.atomic.Value(bool) = .init(false),
     resume_has_seq: std.atomic.Value(bool) = .init(false),
+    serve_error: ?anyerror = null,
 };
 
 fn resumeMockServe(state: *ResumeMock) void {
     while (!state.stop.load(.acquire)) {
         const stream = state.server.accept(state.io) catch return;
-        handleResumeMock(state, stream) catch {};
+        handleResumeMock(state, stream) catch |err| {
+            if (!state.stop.load(.acquire)) state.serve_error = err;
+        };
         stream.close(state.io);
     }
 }
@@ -914,7 +995,10 @@ fn handleResumeMock(state: *ResumeMock, stream: std.Io.net.Stream) !void {
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
 
     while (true) {
-        var request = try http_server.receiveHead();
+        var request = http_server.receiveHead() catch |err| {
+            if (peerClosed(err)) return;
+            return err;
+        };
         const upgrade = request.upgradeRequested();
         switch (upgrade) {
             .websocket => |key_opt| {
@@ -951,7 +1035,10 @@ fn handleResumeMock(state: *ResumeMock, stream: std.Io.net.Stream) !void {
 fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
     const hit = state.ws_hits.fetchAdd(1, .acq_rel);
     try ws.writeMessage("{\"op\":10,\"d\":{\"heartbeat_interval\":100}}", .text);
-    const first = try ws.readSmallMessage();
+    const first = ws.readSmallMessage() catch |err| {
+        if (peerClosed(err)) return;
+        return err;
+    };
     if (std.mem.indexOf(u8, first.data, "\"op\":2") != null) {
         state.saw_identify.store(true, .release);
     }
@@ -984,7 +1071,10 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
             .invalid_then_resume => try ws.writeMessage("{\"op\":9,\"d\":true}", .text),
         }
         while (true) {
-            _ = ws.readSmallMessage() catch break;
+            _ = ws.readSmallMessage() catch |err| {
+                if (peerClosed(err)) break;
+                return err;
+            };
         }
         return;
     }
@@ -1005,6 +1095,10 @@ fn stopResumeMock(state: *ResumeMock, thread: std.Thread) void {
         if (wake.connect(state.io, .{ .mode = .stream })) |stream| stream.close(state.io) else |_| {}
     } else |_| {}
     thread.join();
+    if (state.serve_error) |err| {
+        std.debug.print("resume mock handler failed: {s}\n", .{@errorName(err)});
+        unreachable;
+    }
 }
 
 test "gateway reconnect then resume uses stored session" {

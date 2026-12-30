@@ -118,7 +118,6 @@ pub const App = struct {
     handler_error: ?anyerror = null,
     committed_seq: ?i64 = null,
     gateway_session: []u8 = &.{},
-    chat_commits: u32 = 0,
     deliberation: deliberation_mod.Store,
     model_calls: u32 = 0,
     tools: tool_tree.Store,
@@ -276,7 +275,7 @@ pub const App = struct {
         }
         try gateway.run();
         if (self.handler_error) |err| {
-            logErrName(self.io, "handler stopped", err);
+            try logErrName(self.io, "handler stopped", err);
             return err;
         }
     }
@@ -293,7 +292,7 @@ pub const App = struct {
         defer server.stop();
         server.serve();
         if (self.handler_error) |err| {
-            logErrName(self.io, "handler stopped", err);
+            try logErrName(self.io, "handler stopped", err);
             return err;
         }
     }
@@ -316,7 +315,12 @@ pub const App = struct {
     }
 
     fn containInboundError(self: *App, err: anyerror) bool {
-        logErrName(self.io, "reply failed", err);
+        logErrName(self.io, "reply failed", err) catch |log_err| {
+            self.handler_error = log_err;
+            if (self.gateway) |gateway| gateway.stop();
+            if (self.webhook_server) |server| server.stop();
+            return true;
+        };
         if (err != error.OutOfMemory and !self.persist_failed) return false;
         self.handler_error = err;
         if (self.gateway) |gateway| gateway.stop();
@@ -333,7 +337,7 @@ pub const App = struct {
         self.ensureBound();
         if (self.offline) try self.mock_qq.noteReceived(message.message_id);
         var seq_buf: [32]u8 = undefined;
-        const keys = dedupKeys(message, &seq_buf);
+        const keys = try dedupKeys(message, &seq_buf);
         if (self.dedup.lookup(&keys)) |outcome| {
             if (!outcome.acked) {
                 if (self.outbox.items.items.len > 0) {
@@ -423,7 +427,6 @@ pub const App = struct {
         if (self.outbox.items.items.len > 0) {
             self.dedup.setSeq(&keys, self.outbox.items.items[self.outbox.items.items.len - 1].msg_seq);
         }
-        self.chat_commits += 1;
         try self.persistNow();
         if (self.crash_point == .after_commit_before_send) return error.SimulatedCrash;
         try self.drainOutbox();
@@ -598,20 +601,21 @@ fn replayDeliberation(app: *App, payload: []const u8) !void {
 
 fn replayCommit(app: *App, payload: []const u8) !void {
     var parts = std.mem.splitScalar(u8, payload, '\t');
-    const event_id = parts.next() orelse return;
-    const msg_id = parts.next() orelse payload;
-    const msg_idx = parts.next() orelse "";
-    const seq_key = parts.next() orelse "";
+    const event_id = parts.next() orelse return error.CorruptLog;
+    if (event_id.len == 0) return error.CorruptLog;
+    const msg_id = parts.next() orelse return error.CorruptLog;
+    const msg_idx = parts.next() orelse return error.CorruptLog;
+    const seq_key = parts.next() orelse return error.CorruptLog;
     const reply = parts.rest();
     const keys = [_][]const u8{ event_id, msg_id, msg_idx, seq_key };
     if (app.dedup.lookup(&keys) != null) return;
     try app.dedup.record(&keys, if (reply.len > 0) reply else "");
 }
 
-fn dedupKeys(message: ports.InboundMessage, seq_buf: *[32]u8) [4][]const u8 {
+fn dedupKeys(message: ports.InboundMessage, seq_buf: *[32]u8) ![4][]const u8 {
     var keys = [_][]const u8{ message.event_id, message.message_id, message.msg_idx, "" };
     if (message.inbound_msg_seq) |seq| {
-        keys[3] = std.fmt.bufPrint(seq_buf, "seq:{d}", .{seq}) catch "";
+        keys[3] = try std.fmt.bufPrint(seq_buf, "seq:{d}", .{seq});
     }
     return keys;
 }
@@ -651,11 +655,11 @@ fn isSendFailure(err: anyerror) bool {
     return err == error.SendFailed or err == error.InvalidPayload;
 }
 
-fn logErrName(io: Io, prefix: []const u8, err: anyerror) void {
+fn logErrName(io: Io, prefix: []const u8, err: anyerror) !void {
     var buf: [256]u8 = undefined;
     var writer = Io.File.Writer.init(.stderr(), io, &buf);
-    writer.interface.print("{s}: {s}\n", .{ prefix, @errorName(err) }) catch {};
-    writer.interface.flush() catch {};
+    try writer.interface.print("{s}: {s}\n", .{ prefix, @errorName(err) });
+    try writer.interface.flush();
 }
 
 fn testRuntime(data_dir: []const u8) config.Runtime {
@@ -1228,6 +1232,30 @@ test "journal deliberation without a tab fails restore" {
     var log = try log_mod.Log.open(std.testing.allocator, io, dir_path, runtime.log_segment_records);
     defer log.deinit();
     _ = try log.append("deliberation", "missing-tab");
+    try std.testing.expectError(error.CorruptLog, App.initOffline(std.testing.allocator, io, runtime));
+}
+
+test "commit without an event id fails restore" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer app.deinit();
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-commit",
+            .content = "/help",
+            .user_openid = "u1",
+            .event_id = "e-commit",
+        });
+    }
+    var log = try log_mod.Log.open(std.testing.allocator, io, dir_path, runtime.log_segment_records);
+    defer log.deinit();
+    _ = try log.append("commit", "\tm-commit\t\t\treply");
     try std.testing.expectError(error.CorruptLog, App.initOffline(std.testing.allocator, io, runtime));
 }
 
