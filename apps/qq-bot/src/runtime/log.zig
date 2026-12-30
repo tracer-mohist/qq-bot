@@ -1,7 +1,10 @@
 //! Local append-only segmented event log.
 //!
 //! Snapshots are periodic load images. The log is the source of truth after
-//! the snapshot sequence. Replay never performs I/O effects.
+//! the snapshot sequence. Replay never performs I/O effects. After a durable
+//! snapshot, sealed segments whose records are covered by every retained
+//! snapshot can be removed. Recovery then starts at the first remaining
+//! segment.
 
 const std = @import("std");
 const Io = std.Io;
@@ -90,14 +93,19 @@ pub const Log = struct {
             else => |e| return e,
         };
         defer dir.close(self.io);
+        var seen = false;
         var segment: u32 = 1;
         while (segment <= self.segment) : (segment += 1) {
             const name = try std.fmt.allocPrint(allocator, "seg-{d:0>4}.log", .{segment});
             defer allocator.free(name);
             const bytes = dir.readFileAlloc(self.io, name, allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
-                error.FileNotFound => continue,
+                error.FileNotFound => {
+                    if (seen) return error.CorruptLog;
+                    continue;
+                },
                 else => |e| return e,
             };
+            seen = true;
             defer allocator.free(bytes);
             var lines = std.mem.splitScalar(u8, bytes, '\n');
             while (lines.next()) |line| {
@@ -109,6 +117,29 @@ pub const Log = struct {
         }
     }
 
+    pub fn compactSealed(self: *Log, keep_after_seq: u64) !void {
+        if (self.segment <= 1) return;
+        var cwd = Io.Dir.cwd();
+        var dir = cwd.openDir(self.io, self.dir_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        defer dir.close(self.io);
+
+        var segment: u32 = 1;
+        while (segment < self.segment) : (segment += 1) {
+            const name = try std.fmt.allocPrint(self.allocator, "seg-{d:0>4}.log", .{segment});
+            defer self.allocator.free(name);
+            const bytes = dir.readFileAlloc(self.io, name, self.allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            defer self.allocator.free(bytes);
+            const max_seq = try maxSeqInSegment(bytes);
+            if (max_seq <= keep_after_seq) try dir.deleteFile(self.io, name);
+        }
+    }
+
     fn recover(self: *Log) !void {
         var cwd = Io.Dir.cwd();
         var dir = cwd.openDir(self.io, self.dir_path, .{ .iterate = true }) catch |err| switch (err) {
@@ -117,17 +148,28 @@ pub const Log = struct {
         };
         defer dir.close(self.io);
 
+        var segments: std.ArrayList(u32) = .empty;
+        defer segments.deinit(self.allocator);
+        var iterator = dir.iterate();
+        while (try iterator.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const number = parseSegmentName(entry.name) orelse continue;
+            try segments.append(self.allocator, number);
+        }
+        if (segments.items.len == 0) return;
+        std.mem.sort(u32, segments.items, {}, std.sort.asc(u32));
+        var index: usize = 1;
+        while (index < segments.items.len) : (index += 1) {
+            if (segments.items[index] != segments.items[index - 1] + 1) return error.CorruptLog;
+        }
+
         var max_seq: u64 = 0;
-        var last_segment: u32 = 1;
+        var last_segment: u32 = segments.items[0];
         var last_count: u32 = 0;
-        var segment: u32 = 1;
-        while (true) : (segment += 1) {
+        for (segments.items) |segment| {
             const name = try std.fmt.allocPrint(self.allocator, "seg-{d:0>4}.log", .{segment});
             defer self.allocator.free(name);
-            const bytes = dir.readFileAlloc(self.io, name, self.allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
-                error.FileNotFound => break,
-                else => |e| return e,
-            };
+            const bytes = try dir.readFileAlloc(self.io, name, self.allocator, .limited(4 * 1024 * 1024));
             defer self.allocator.free(bytes);
             const recovered = try recoverSegment(self.io, dir, name, bytes);
             var lines = std.mem.splitScalar(u8, recovered.bytes, '\n');
@@ -155,6 +197,33 @@ const Parsed = struct {
     kind: []const u8,
     payload: []const u8,
 };
+
+fn parseSegmentName(name: []const u8) ?u32 {
+    const prefix = "seg-";
+    const suffix = ".log";
+    if (name.len <= prefix.len + suffix.len) return null;
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    if (!std.mem.endsWith(u8, name, suffix)) return null;
+    const digits = name[prefix.len .. name.len - suffix.len];
+    if (digits.len == 0) return null;
+    for (digits) |digit| {
+        if (digit < '0' or digit > '9') return null;
+    }
+    const number = std.fmt.parseInt(u32, digits, 10) catch return null;
+    if (number == 0) return null;
+    return number;
+}
+
+fn maxSeqInSegment(bytes: []const u8) Error!u64 {
+    var max_seq: u64 = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = parseLine(line) orelse return error.CorruptLog;
+        if (parsed.seq > max_seq) max_seq = parsed.seq;
+    }
+    return max_seq;
+}
 
 fn parseLine(line: []const u8) ?Parsed {
     const first = std.mem.indexOfScalar(u8, line, '|') orelse return null;
@@ -254,4 +323,131 @@ test "truncated log tail is recovered" {
     var count = Count{};
     try log.replayAfter(std.testing.allocator, 0, &count);
     try std.testing.expectEqual(@as(u32, 1), count.n);
+}
+
+fn segmentPath(allocator: Allocator, dir_path: []const u8, segment: u32) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/seg-{d:0>4}.log", .{ dir_path, segment });
+}
+
+fn fileExists(io: Io, path: []const u8) !bool {
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    file.close(io);
+    return true;
+}
+
+test "compact removes sealed segments covered by the snapshot sequence" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var log = try Log.open(std.testing.allocator, io, dir_path, 2);
+    defer log.deinit();
+    _ = try log.append("event", "a");
+    _ = try log.append("event", "b");
+    _ = try log.append("event", "c");
+    _ = try log.append("event", "d");
+    _ = try log.append("event", "e");
+    try std.testing.expectEqual(@as(u32, 3), log.segment);
+    try log.compactSealed(4);
+    const first = try segmentPath(std.testing.allocator, dir_path, 1);
+    defer std.testing.allocator.free(first);
+    const second = try segmentPath(std.testing.allocator, dir_path, 2);
+    defer std.testing.allocator.free(second);
+    const third = try segmentPath(std.testing.allocator, dir_path, 3);
+    defer std.testing.allocator.free(third);
+    try std.testing.expect(!try fileExists(io, first));
+    try std.testing.expect(!try fileExists(io, second));
+    try std.testing.expect(try fileExists(io, third));
+}
+
+test "reopen after compact restores sequence and remaining records" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    {
+        var log = try Log.open(std.testing.allocator, io, dir_path, 2);
+        defer log.deinit();
+        _ = try log.append("event", "a");
+        _ = try log.append("event", "b");
+        _ = try log.append("event", "c");
+        _ = try log.append("event", "d");
+        _ = try log.append("event", "e");
+        try log.compactSealed(4);
+    }
+    var log = try Log.open(std.testing.allocator, io, dir_path, 2);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 6), log.next_seq);
+    try std.testing.expectEqual(@as(u32, 3), log.segment);
+    const Count = struct {
+        n: u32 = 0,
+        pub fn visit(self: *@This(), kind: []const u8, payload: []const u8) !void {
+            _ = kind;
+            _ = payload;
+            self.n += 1;
+        }
+    };
+    var after = Count{};
+    try log.replayAfter(std.testing.allocator, 4, &after);
+    try std.testing.expectEqual(@as(u32, 1), after.n);
+    try std.testing.expectEqual(@as(u64, 6), try log.append("event", "f"));
+}
+
+test "compact keeps a sealed segment still needed after the retained sequence" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    var log = try Log.open(std.testing.allocator, io, dir_path, 2);
+    defer log.deinit();
+    _ = try log.append("event", "a");
+    _ = try log.append("event", "b");
+    _ = try log.append("event", "c");
+    _ = try log.append("event", "d");
+    _ = try log.append("event", "e");
+    try log.compactSealed(2);
+    const first = try segmentPath(std.testing.allocator, dir_path, 1);
+    defer std.testing.allocator.free(first);
+    const second = try segmentPath(std.testing.allocator, dir_path, 2);
+    defer std.testing.allocator.free(second);
+    try std.testing.expect(!try fileExists(io, first));
+    try std.testing.expect(try fileExists(io, second));
+    const Count = struct {
+        n: u32 = 0,
+        pub fn visit(self: *@This(), kind: []const u8, payload: []const u8) !void {
+            _ = kind;
+            _ = payload;
+            self.n += 1;
+        }
+    };
+    var after = Count{};
+    try log.replayAfter(std.testing.allocator, 2, &after);
+    try std.testing.expectEqual(@as(u32, 3), after.n);
+}
+
+test "missing sealed segment after a remaining segment fails closed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    {
+        var log = try Log.open(std.testing.allocator, io, dir_path, 2);
+        defer log.deinit();
+        _ = try log.append("event", "a");
+        _ = try log.append("event", "b");
+        _ = try log.append("event", "c");
+        _ = try log.append("event", "d");
+        _ = try log.append("event", "e");
+    }
+    const second = try segmentPath(std.testing.allocator, dir_path, 2);
+    defer std.testing.allocator.free(second);
+    try Io.Dir.cwd().deleteFile(io, second);
+    try std.testing.expectError(error.CorruptLog, Log.open(std.testing.allocator, io, dir_path, 2));
 }

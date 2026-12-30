@@ -667,6 +667,10 @@ pub const App = struct {
                 try persist.saveChannel(self.io, self.runtime.data_dir, session.key, game_id);
             }
         }
+        if (try persist.retainedLogSeq(self.io, self.allocator, self.runtime.data_dir)) |keep_after| {
+            try self.event_log.compactSealed(keep_after);
+        }
+        try persist.boundJournal(self.io, self.runtime.data_dir);
     }
 
     pub fn restore(self: *App) !void {
@@ -2001,4 +2005,145 @@ test "signal path reports a failed final snapshot" {
     try std.testing.expect(runner.err != null);
     app.persist_on_deinit = false;
     try app.deinit();
+}
+
+fn dataFileExists(io: Io, dir_path: []const u8, name: []const u8) !bool {
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ dir_path, name });
+    defer std.testing.allocator.free(path);
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    file.close(io);
+    return true;
+}
+
+fn compactRuntime(data_dir: []const u8) config.Runtime {
+    var runtime = testRuntime(data_dir);
+    runtime.log_segment_records = 2;
+    return runtime;
+}
+
+test "durable snapshot removes sealed log segments and recovery still works" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = compactRuntime(dir_path);
+    const first = ports.InboundMessage{
+        .kind = .c2c,
+        .message_id = "m-compact-1",
+        .content = "/help",
+        .user_openid = "u-compact",
+        .event_id = "e-compact-1",
+    };
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer deinitApp(&app);
+        try app.handleAndReply(first);
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-2",
+            .content = "/help",
+            .user_openid = "u-compact",
+            .event_id = "e-compact-2",
+        });
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-3",
+            .content = "/help",
+            .user_openid = "u-compact",
+            .event_id = "e-compact-3",
+        });
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-4",
+            .content = "/help",
+            .user_openid = "u-compact",
+            .event_id = "e-compact-4",
+        });
+    }
+    try std.testing.expect(!try dataFileExists(io, dir_path, "seg-0001.log"));
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&app);
+    try std.testing.expect(app.dedup.lookup(&.{"m-compact-1"}) != null);
+    try std.testing.expect(app.dedup.lookup(&.{"m-compact-4"}) != null);
+    const sends_before = app.mock_qq.sends.items.len;
+    try app.handleAndReply(first);
+    try std.testing.expectEqual(sends_before, app.mock_qq.sends.items.len);
+}
+
+test "corrupt current snapshot still restores after sealed segments are removed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = compactRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer deinitApp(&app);
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-prev-1",
+            .content = "/help",
+            .user_openid = "u-compact-prev",
+            .event_id = "e-compact-prev-1",
+        });
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-prev-2",
+            .content = "/help",
+            .user_openid = "u-compact-prev",
+            .event_id = "e-compact-prev-2",
+        });
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-prev-3",
+            .content = "/help",
+            .user_openid = "u-compact-prev",
+            .event_id = "e-compact-prev-3",
+        });
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-compact-prev-4",
+            .content = "/help",
+            .user_openid = "u-compact-prev",
+            .event_id = "e-compact-prev-4",
+        });
+    }
+    try std.testing.expect(!try dataFileExists(io, dir_path, "seg-0001.log"));
+    const current = try std.fmt.allocPrint(std.testing.allocator, "{s}/snapshot.json", .{dir_path});
+    defer std.testing.allocator.free(current);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = current, .data = "corrupt" });
+    var app = try App.initOffline(std.testing.allocator, io, runtime);
+    defer deinitApp(&app);
+    try std.testing.expect(app.dedup.lookup(&.{"m-compact-prev-1"}) != null);
+    try std.testing.expect(app.dedup.lookup(&.{"m-compact-prev-4"}) != null);
+}
+
+test "durable snapshot bounds journal.log" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const runtime = testRuntime(dir_path);
+    {
+        var app = try App.initOffline(std.testing.allocator, io, runtime);
+        defer deinitApp(&app);
+        try app.handleAndReply(.{
+            .kind = .c2c,
+            .message_id = "m-journal-bound",
+            .content = "/help",
+            .user_openid = "u-journal-bound",
+            .event_id = "e-journal-bound",
+        });
+    }
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/journal.log", .{dir_path});
+    defer std.testing.allocator.free(path);
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(1024));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, 0), bytes.len);
 }
