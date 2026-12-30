@@ -7,7 +7,7 @@ const app_mod = @import("app.zig");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var loaded = config.load(io, init.gpa, init.environ_map) catch |err| {
-        logFail(io, err);
+        try logFail(io, err);
         return err;
     };
     defer loaded.deinit();
@@ -17,22 +17,22 @@ pub fn main(init: std.process.Init) !void {
     const deinit_result = runtime_app.deinit();
     if (run_result) |_| {
         deinit_result catch |err| {
-            logFail(io, err);
+            try logFail(io, err);
             return err;
         };
     } else |run_err| {
         deinit_result catch |deinit_err| {
-            logFail(io, deinit_err);
+            try logFail(io, deinit_err);
         };
         return run_err;
     }
 }
 
-fn logFail(io: std.Io, err: anyerror) void {
+fn logFail(io: std.Io, err: anyerror) !void {
     var buf: [256]u8 = undefined;
     var writer = std.Io.File.Writer.init(.stderr(), io, &buf);
-    writer.interface.print("startup failed: {s}\n", .{@errorName(err)}) catch {};
-    writer.interface.flush() catch {};
+    try writer.interface.print("startup failed: {s}\n", .{@errorName(err)});
+    try writer.interface.flush();
 }
 
 pub const ports = @import("ports.zig");

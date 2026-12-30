@@ -161,9 +161,7 @@ const Runner = struct {
 };
 
 fn stopRunner(harness: *Harness, app: *qq_bot.app.App, thread: std.Thread) void {
-    if (app.gateway) |gateway| {
-        gateway.stop_flag.store(true, .release);
-    }
+    app.requestStop() catch |err| harness.qq.recordError(err);
     harness.qq.dropWebsocket() catch |err| harness.qq.recordError(err);
     harness.qq.wakeGateway() catch |err| harness.qq.recordError(err);
     thread.join();
@@ -559,11 +557,12 @@ fn snapshotExists(io: Io, dir_path: []const u8) !bool {
     var cwd = Io.Dir.cwd();
     var dir = try cwd.openDir(io, dir_path, .{});
     defer dir.close(io);
-    dir.access(io, "snapshot.json", .{}) catch |err| switch (err) {
+    const bytes = dir.readFileAlloc(io, "snapshot.json", std.testing.allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => |e| return e,
     };
-    return true;
+    defer std.testing.allocator.free(bytes);
+    return bytes.len > 0;
 }
 
 test "SIGTERM stops the websocket runtime and persists a final snapshot" {

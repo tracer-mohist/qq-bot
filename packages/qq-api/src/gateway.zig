@@ -367,7 +367,13 @@ fn heartbeatLoop(state: *HeartbeatState) void {
 fn heartbeatLoopOnce(state: *HeartbeatState) !void {
     const interval_ms: i64 = @intCast(state.gateway.heartbeat_interval_ms);
     while (!heartbeatStopped(state)) {
-        try state.gateway.io.sleep(.fromMilliseconds(interval_ms), .awake);
+        var remaining = interval_ms;
+        while (remaining > 0) {
+            if (heartbeatStopped(state)) return;
+            const slice = @min(remaining, 50);
+            try state.gateway.io.sleep(.fromMilliseconds(slice), .awake);
+            remaining -= slice;
+        }
         if (heartbeatStopped(state)) return;
         const beat = try encodeHeartbeat(state.gateway.allocator, state.gateway.last_seq);
         defer state.gateway.allocator.free(beat);

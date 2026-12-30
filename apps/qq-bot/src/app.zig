@@ -124,6 +124,8 @@ pub const App = struct {
     crash_point: CrashPoint = .none,
     persist_on_deinit: bool = true,
     persist_failed: bool = false,
+    stop_mutex: Io.Mutex = .init,
+    transport_live: std.atomic.Value(bool) = .init(false),
     stop_requested: std.atomic.Value(bool) = .init(false),
     stop_watch_done: std.atomic.Value(bool) = .init(false),
     stop_error: ?anyerror = null,
@@ -219,8 +221,38 @@ pub const App = struct {
 
     pub fn requestStop(self: *App) !void {
         self.stop_requested.store(true, .release);
+        self.stop_mutex.lockUncancelable(self.io);
+        defer self.stop_mutex.unlock(self.io);
         if (self.gateway) |gateway| gateway.stop();
         if (self.webhook_server) |server| try server.stop();
+    }
+
+    fn publishGateway(self: *App, gateway: *live.Gateway) void {
+        self.stop_mutex.lockUncancelable(self.io);
+        defer self.stop_mutex.unlock(self.io);
+        self.gateway = gateway;
+        self.transport_live.store(true, .release);
+    }
+
+    fn unpublishGateway(self: *App) void {
+        self.stop_mutex.lockUncancelable(self.io);
+        defer self.stop_mutex.unlock(self.io);
+        self.gateway = null;
+        self.transport_live.store(false, .release);
+    }
+
+    fn publishWebhook(self: *App, server: *live.webhook.Server) void {
+        self.stop_mutex.lockUncancelable(self.io);
+        defer self.stop_mutex.unlock(self.io);
+        self.webhook_server = server;
+        self.transport_live.store(true, .release);
+    }
+
+    fn unpublishWebhook(self: *App) void {
+        self.stop_mutex.lockUncancelable(self.io);
+        defer self.stop_mutex.unlock(self.io);
+        self.webhook_server = null;
+        self.transport_live.store(false, .release);
     }
 
     fn persistFinalSnapshot(self: *App) !void {
@@ -322,8 +354,8 @@ pub const App = struct {
             },
         };
         defer gateway.deinit();
-        self.gateway = &gateway;
-        defer self.gateway = null;
+        self.publishGateway(&gateway);
+        defer self.unpublishGateway();
         if (self.stop_requested.load(.acquire) or stop_signal_received.load(.acquire)) gateway.stop();
         if (self.gateway_session.len > 0) {
             gateway.session_id = try self.allocator.dupe(u8, self.gateway_session);
@@ -344,9 +376,9 @@ pub const App = struct {
             .handler = onWebhookEvent,
             .handler_ctx = self,
         }, self.runtime.webhook_bind, self.runtime.webhook_port);
-        self.webhook_server = &server;
-        defer self.webhook_server = null;
         defer server.deinit();
+        self.publishWebhook(&server);
+        defer self.unpublishWebhook();
         if (self.stop_requested.load(.acquire) or stop_signal_received.load(.acquire)) try server.stop();
         server.serve() catch |serve_err| {
             server.stop() catch |stop_err| {
@@ -372,7 +404,7 @@ pub const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         const message = live.inboundFromEvent(parsed) orelse return;
         self.handleAndReply(message) catch |err| {
-            _ = self.containInboundError(err);
+            if (self.containInboundError(err)) return;
         };
     }
 
@@ -1914,7 +1946,7 @@ test "SIGTERM stops the webhook runtime and persists a final snapshot" {
     var runner = SignalRunner{ .app = &app };
     const thread = try std.Thread.spawn(.{}, SignalRunner.run, .{&runner});
     var spins: usize = 0;
-    while (app.webhook_server == null) {
+    while (!app.transport_live.load(.acquire)) {
         if (spins > 400) return error.Timeout;
         try Io.sleep(io, .fromMilliseconds(10), .awake);
         spins += 1;
@@ -1956,7 +1988,7 @@ test "signal path reports a failed final snapshot" {
     var runner = SignalRunner{ .app = &app };
     const thread = try std.Thread.spawn(.{}, SignalRunner.run, .{&runner});
     var spins: usize = 0;
-    while (app.webhook_server == null) {
+    while (!app.transport_live.load(.acquire)) {
         if (spins > 400) return error.Timeout;
         try Io.sleep(io, .fromMilliseconds(10), .awake);
         spins += 1;
