@@ -26,6 +26,7 @@ pub const Runtime = struct {
     shard_count: u32 = 1,
     max_session_turns: u32 = 12,
     reconnect_backoff_ms: u32 = 1000,
+    gateway_fetch_min_interval_ms: u32 = 30_000,
     log_message_bodies: bool = false,
     data_dir: []const u8 = "var/qq-bot",
     action_timeout_ms: u32 = 60_000,
@@ -132,6 +133,7 @@ test "runtime defaults cover C2C and group intents" {
     try std.testing.expectEqual(Transport.websocket, runtime.transport);
     try std.testing.expectEqual(@as(u32, 1 << 25), runtime.intents);
     try std.testing.expect(!runtime.log_message_bodies);
+    try std.testing.expectEqual(@as(u32, 30_000), runtime.gateway_fetch_min_interval_ms);
 }
 
 test "runtime config loads from QQ_BOT_RUNTIME_CONFIG outside the checkout" {

@@ -32,7 +32,14 @@ pub const Options = struct {
     skip_handler: ?SkipHandler = null,
     handler_ctx: ?*anyopaque = null,
     reconnect_backoff_ms: u32 = 1000,
+    /// Floor for reconnect delay so GET /gateway stays within 2 QPM. Tests may set 0.
+    gateway_fetch_min_interval_ms: u32 = default_gateway_fetch_min_interval_ms,
 };
+
+/// Documented GET /gateway limit is 2 queries per minute.
+pub const gateway_fetch_per_minute: u32 = 2;
+/// 60_000 / 2. Reconnect delay is floored to this interval; there is no second limiter.
+pub const default_gateway_fetch_min_interval_ms: u32 = 60_000 / gateway_fetch_per_minute;
 
 /// Exponential reconnect delay from the configured base, capped at 32 times that base.
 pub fn reconnectDelayMs(base_ms: u32, attempt: u32) u32 {
@@ -46,6 +53,19 @@ pub fn reconnectDelayMs(base_ms: u32, attempt: u32) u32 {
 pub fn rateLimitDelayMs(base_ms: u32) u32 {
     const cap = reconnectDelayMs(base_ms, 5);
     const delay = @as(u64, cap) * 2;
+    return @intCast(@min(delay, std.math.maxInt(u32)));
+}
+
+/// Reconnect delay used before the next GET /gateway, floored to the 2 QPM interval.
+pub fn pacedReconnectDelayMs(base_ms: u32, attempt: u32, min_interval_ms: u32) u32 {
+    return @max(reconnectDelayMs(base_ms, attempt), min_interval_ms);
+}
+
+/// Close 4008 delay, kept longer than the paced reconnect cap.
+pub fn pacedRateLimitDelayMs(base_ms: u32, min_interval_ms: u32) u32 {
+    const paced_cap = pacedReconnectDelayMs(base_ms, 5, min_interval_ms);
+    const doubled = @as(u64, paced_cap) * 2;
+    const delay = @max(doubled, rateLimitDelayMs(base_ms));
     return @intCast(@min(delay, std.math.maxInt(u32)));
 }
 
@@ -180,9 +200,13 @@ pub const Gateway = struct {
 
     fn sleepReconnectBackoff(self: *Gateway) !void {
         const delay = if (self.rate_limit_wait)
-            rateLimitDelayMs(self.options.reconnect_backoff_ms)
+            pacedRateLimitDelayMs(self.options.reconnect_backoff_ms, self.options.gateway_fetch_min_interval_ms)
         else
-            reconnectDelayMs(self.options.reconnect_backoff_ms, self.reconnect_attempt);
+            pacedReconnectDelayMs(
+                self.options.reconnect_backoff_ms,
+                self.reconnect_attempt,
+                self.options.gateway_fetch_min_interval_ms,
+            );
         self.rate_limit_wait = false;
         self.last_backoff_ms.store(delay, .release);
         const previous_max = self.max_backoff_ms.load(.acquire);
@@ -579,9 +603,13 @@ pub fn fetchGatewayUrl(
             .user_agent = .{ .override = "qq-api/0.1.0" },
         },
     });
+    if (result.status == .too_many_requests) return error.GatewayRateLimited;
     if (result.status != .ok) return error.GatewayRequestFailed;
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response_writer.written(), .{});
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response_writer.written(), .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidGatewayResponse,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGatewayResponse;
     const url_val = parsed.value.object.get("url") orelse return error.InvalidGatewayResponse;
@@ -1224,6 +1252,9 @@ const ResumeMock = struct {
     heartbeat_interval_ms: u32 = 100,
     stop: std.atomic.Value(bool) = .init(false),
     ws_hits: std.atomic.Value(u32) = .init(0),
+    gateway_hits: std.atomic.Value(u32) = .init(0),
+    gateway_fail_remaining: std.atomic.Value(u32) = .init(0),
+    gateway_invalid_remaining: std.atomic.Value(u32) = .init(0),
     saw_identify: std.atomic.Value(bool) = .init(false),
     saw_resume: std.atomic.Value(bool) = .init(false),
     saw_heartbeat: std.atomic.Value(bool) = .init(false),
@@ -1278,6 +1309,24 @@ fn handleResumeMock(state: *ResumeMock, stream: std.Io.net.Stream) !void {
             return;
         }
         if (std.mem.eql(u8, request.head.target, "/gateway")) {
+            _ = state.gateway_hits.fetchAdd(1, .acq_rel);
+            if (state.gateway_fail_remaining.load(.acquire) > 0) {
+                _ = state.gateway_fail_remaining.fetchSub(1, .acq_rel);
+                try request.respond("{\"message\":\"rate limited\",\"err_code\":40023001}", .{
+                    .status = .too_many_requests,
+                    .keep_alive = false,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
+                return;
+            }
+            if (state.gateway_invalid_remaining.load(.acquire) > 0) {
+                _ = state.gateway_invalid_remaining.fetchSub(1, .acq_rel);
+                try request.respond("{", .{
+                    .keep_alive = false,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
+                return;
+            }
             var body_buf: [96]u8 = undefined;
             const body = try std.fmt.bufPrint(&body_buf, "{{\"url\":\"ws://127.0.0.1:{d}/\"}}", .{state.port});
             try request.respond(body, .{
@@ -1591,7 +1640,10 @@ fn startCloseGateway(state: *ResumeMock, gw: *Gateway, tokens: *token.Manager, h
         .http = http,
         .tokens = tokens,
         .api_base = api_base,
-        .options = .{ .reconnect_backoff_ms = 1 },
+        .options = .{
+            .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 0,
+        },
     };
 }
 
@@ -1884,6 +1936,20 @@ test "close 4008 delay is longer than the capped reconnect backoff" {
     try std.testing.expectEqual(@as(u32, 0), rateLimitDelayMs(0));
 }
 
+test "GET /gateway pacing floors reconnect delay at 2 per minute" {
+    try std.testing.expectEqual(@as(u32, 2), gateway_fetch_per_minute);
+    try std.testing.expectEqual(@as(u32, 30_000), default_gateway_fetch_min_interval_ms);
+    try std.testing.expectEqual(@as(u32, 30_000), pacedReconnectDelayMs(1000, 0, 30_000));
+    try std.testing.expectEqual(@as(u32, 30_000), pacedReconnectDelayMs(1000, 1, 30_000));
+    try std.testing.expectEqual(@as(u32, 32_000), pacedReconnectDelayMs(1000, 5, 30_000));
+    try std.testing.expectEqual(@as(u32, 1_000), pacedReconnectDelayMs(1000, 0, 0));
+    try std.testing.expectEqual(@as(u32, 64_000), pacedRateLimitDelayMs(1000, 30_000));
+    try std.testing.expect(pacedRateLimitDelayMs(1000, 30_000) > pacedReconnectDelayMs(1000, 5, 30_000));
+    try std.testing.expectEqual(@as(u32, 60_000), pacedRateLimitDelayMs(1, 30_000));
+    try std.testing.expect(pacedRateLimitDelayMs(1, 30_000) > pacedReconnectDelayMs(1, 5, 30_000));
+    try std.testing.expectEqual(@as(u32, 64), pacedRateLimitDelayMs(1, 0));
+}
+
 const RunCapture = struct {
     gw: *Gateway,
     err: ?anyerror = null,
@@ -1934,7 +2000,10 @@ test "transient disconnects retry past the old process budget" {
         .http = &http,
         .tokens = &tokens,
         .api_base = api_base,
-        .options = .{ .reconnect_backoff_ms = 1 },
+        .options = .{
+            .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 0,
+        },
     };
     defer gw.deinit();
 
@@ -1986,7 +2055,10 @@ test "healthy session resets the reconnect budget" {
         .http = &http,
         .tokens = &tokens,
         .api_base = api_base,
-        .options = .{ .reconnect_backoff_ms = 8 },
+        .options = .{
+            .reconnect_backoff_ms = 8,
+            .gateway_fetch_min_interval_ms = 0,
+        },
     };
     defer gw.deinit();
 
@@ -2045,6 +2117,7 @@ fn startHoldGateway(
         .api_base = api_base,
         .options = .{
             .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 0,
             .handler = handler,
             .handler_ctx = handler_ctx,
         },
@@ -2328,4 +2401,249 @@ test "dispatch backlog reconnects without exceeding queue capacity" {
     run_thread.join();
     joined = true;
     try std.testing.expect(capture.err == null);
+}
+
+fn waitGatewayHits(state: *ResumeMock, min_hits: u32) !void {
+    var spins: u32 = 0;
+    while (state.gateway_hits.load(.acquire) < min_hits) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try state.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "reconnect delay paces GET /gateway fetches" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .drop_before_ready,
+        .drop_count = 100,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{
+            .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 40,
+        },
+    };
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitGatewayHits(&state, 3);
+    try std.testing.expectEqual(@as(u32, 40), gw.last_backoff_ms.load(.acquire));
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+    try std.testing.expect(state.gateway_hits.load(.acquire) >= 3);
+}
+
+test "GET /gateway 429 retries after the paced reconnect delay" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .hold,
+        .gateway_fail_remaining = .init(2),
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{
+            .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 40,
+        },
+    };
+    defer gw.deinit();
+
+    try std.testing.expectError(error.GatewayRateLimited, gw.runOnce());
+    try std.testing.expectEqual(@as(u32, 1), state.gateway_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), state.ws_hits.load(.acquire));
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 1);
+    try std.testing.expect(state.gateway_hits.load(.acquire) >= 3);
+    try std.testing.expect(gw.last_backoff_ms.load(.acquire) >= 40);
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+}
+
+test "invalid GET /gateway body retries after the paced reconnect delay" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .hold,
+        .gateway_invalid_remaining = .init(2),
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{
+            .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 40,
+        },
+    };
+    defer gw.deinit();
+
+    try std.testing.expectError(error.InvalidGatewayResponse, gw.runOnce());
+    try std.testing.expectEqual(@as(u32, 1), state.gateway_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), state.ws_hits.load(.acquire));
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitWsHits(&state, 1);
+    try std.testing.expect(state.gateway_hits.load(.acquire) >= 3);
+    try std.testing.expect(gw.last_backoff_ms.load(.acquire) >= 40);
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+}
+
+test "stop during paced GET /gateway delay ends reconnect" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .drop_before_ready,
+        .drop_count = 100,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+
+    var gw: Gateway = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .tokens = &tokens,
+        .api_base = api_base,
+        .options = .{
+            .reconnect_backoff_ms = 1,
+            .gateway_fetch_min_interval_ms = 200,
+        },
+    };
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    try waitGatewayHits(&state, 1);
+    var spins: u32 = 0;
+    while (gw.last_backoff_ms.load(.acquire) == 0) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 200), gw.last_backoff_ms.load(.acquire));
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
+    try std.testing.expectEqual(@as(u32, 1), state.gateway_hits.load(.acquire));
 }
