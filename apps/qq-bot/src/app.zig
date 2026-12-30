@@ -654,6 +654,9 @@ fn productionRuntime(data_dir: []const u8) config.Runtime {
     return runtime;
 }
 
+const expire_timeout_ms: u32 = 2_000;
+const expire_wait_ms: u64 = 2_200;
+
 test "restore fails closed when both snapshots are corrupt" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -903,7 +906,7 @@ test "expired window waits for the next inbound message" {
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     var runtime = testRuntime(dir_path);
-    runtime.action_timeout_ms = 40;
+    runtime.action_timeout_ms = expire_timeout_ms;
     {
         var app = try App.initOffline(std.testing.allocator, io, runtime);
         defer app.deinit();
@@ -914,7 +917,7 @@ test "expired window waits for the next inbound message" {
         const game = app.games.getByChannel("group:g-ex", null).?;
         try std.testing.expect(game.phase == .action_collection);
     }
-    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
     app.mock_model.reply = "The lantern answers.";
@@ -1060,14 +1063,14 @@ test "failed timeout is retried on a later message" {
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     var runtime = testRuntime(dir_path);
-    runtime.action_timeout_ms = 40;
+    runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-ft-start", "g-ft", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ft-begin", "g-ft", "host", "/trpg begin"));
     try app.handleAndReply(groupAppMsg("m-ft-act", "g-ft", "host", "look around"));
-    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     app.crash_point = .after_resolve;
     const before = app.mock_qq.sends.items.len;
     try app.handleAndReply(groupAppMsg("m-ft-fail", "g-ft", "host", "/help"));
@@ -1117,7 +1120,7 @@ test "paused expired collection window stays paused until switched back" {
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     var runtime = testRuntime(dir_path);
-    runtime.action_timeout_ms = 40;
+    runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
     app.mock_model.reply = "The lantern answers.";
@@ -1131,7 +1134,7 @@ test "paused expired collection window stays paused until switched back" {
     const paused = app.games.get(first_key[0..first_key_len]).?;
     try std.testing.expect(paused.paused);
     try std.testing.expect(paused.phase == .action_collection);
-    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     try app.handleAndReply(groupAppMsg("m-pz-help", "g-pz", "host", "/help"));
     try std.testing.expect(paused.paused);
     try std.testing.expect(paused.phase == .action_collection);
@@ -1154,7 +1157,7 @@ test "interval 400 sends narration then the command reply" {
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     var runtime = testRuntime(dir_path);
-    runtime.action_timeout_ms = 40;
+    runtime.action_timeout_ms = expire_timeout_ms;
     runtime.outbox_min_interval_ms = 400;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
@@ -1163,7 +1166,7 @@ test "interval 400 sends narration then the command reply" {
     try app.handleAndReply(groupAppMsg("m-iv-begin", "g-iv", "host", "/trpg begin"));
     try app.handleAndReply(groupAppMsg("m-iv-act", "g-iv", "host", "look around"));
     try std.testing.expect(app.outbox.items.items.len == 0);
-    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     const game = app.games.getByChannel("group:g-iv", null).?;
     try std.testing.expect(aggregate.Store.roundDue(game, app.clock.clock()));
     const before = app.mock_qq.sends.items.len;
@@ -1320,14 +1323,14 @@ test "invalid route opens no session and settles nothing" {
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     var runtime = productionRuntime(dir_path);
-    runtime.action_timeout_ms = 40;
+    runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-ir-start", "g-ir", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ir-begin", "g-ir", "host", "/trpg begin"));
     try app.handleAndReply(groupAppMsg("m-ir-act", "g-ir", "host", "look around"));
-    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     const due = app.games.getByChannel("group:g-ir", null).?;
     try std.testing.expect(aggregate.Store.roundDue(due, app.clock.clock()));
     const before = app.mock_qq.sends.items.len;
@@ -1363,14 +1366,14 @@ test "timeout send failure is not rewritten as internal" {
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir_path);
     var runtime = productionRuntime(dir_path);
-    runtime.action_timeout_ms = 40;
+    runtime.action_timeout_ms = expire_timeout_ms;
     var app = try App.initOffline(std.testing.allocator, io, runtime);
     defer app.deinit();
     app.mock_model.reply = "The lantern answers.";
     try app.handleAndReply(groupAppMsg("m-ts-start", "g-ts", "host", "/trpg start lantern"));
     try app.handleAndReply(groupAppMsg("m-ts-begin", "g-ts", "host", "/trpg begin"));
     try app.handleAndReply(groupAppMsg("m-ts-act", "g-ts", "host", "look around"));
-    try Io.sleep(io, .fromMilliseconds(80), .awake);
+    try Io.sleep(io, .fromMilliseconds(expire_wait_ms), .awake);
     const before = app.mock_qq.sends.items.len;
     app.mock_qq.fail_sends = 1;
     try std.testing.expectError(error.SendFailed, app.handleAndReply(groupAppMsg("m-ts-help", "g-ts", "host", "/help")));
