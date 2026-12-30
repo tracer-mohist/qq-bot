@@ -42,6 +42,13 @@ pub fn reconnectDelayMs(base_ms: u32, attempt: u32) u32 {
     return @intCast(@min(delay, std.math.maxInt(u32)));
 }
 
+/// Close 4008 waits twice the capped reconnect delay, which is longer than any normal backoff.
+pub fn rateLimitDelayMs(base_ms: u32) u32 {
+    const cap = reconnectDelayMs(base_ms, 5);
+    const delay = @as(u64, cap) * 2;
+    return @intCast(@min(delay, std.math.maxInt(u32)));
+}
+
 pub const CloseAction = enum {
     resume_session,
     identify,
@@ -78,6 +85,7 @@ pub const Gateway = struct {
     last_seq: ?i64 = null,
     committed_seq: ?i64 = null,
     last_close_code: ?u16 = null,
+    rate_limit_wait: bool = false,
     heartbeat_interval_ms: u32 = 45000,
     heartbeat_acked: std.atomic.Value(bool) = .init(true),
     reconnect_attempt: u32 = 0,
@@ -125,6 +133,7 @@ pub const Gateway = struct {
 
     fn applyClose(self: *Gateway, code: u16) !void {
         self.last_close_code = code;
+        self.rate_limit_wait = code == 4008;
         switch (classifyClose(code)) {
             .resume_session, .resume_or_identify => {},
             .identify => self.clearSession(),
@@ -170,7 +179,11 @@ pub const Gateway = struct {
     }
 
     fn sleepReconnectBackoff(self: *Gateway) !void {
-        const delay = reconnectDelayMs(self.options.reconnect_backoff_ms, self.reconnect_attempt);
+        const delay = if (self.rate_limit_wait)
+            rateLimitDelayMs(self.options.reconnect_backoff_ms)
+        else
+            reconnectDelayMs(self.options.reconnect_backoff_ms, self.reconnect_attempt);
+        self.rate_limit_wait = false;
         self.last_backoff_ms.store(delay, .release);
         const previous_max = self.max_backoff_ms.load(.acquire);
         if (delay > previous_max) self.max_backoff_ms.store(delay, .release);
@@ -1043,6 +1056,11 @@ test "applyClose identifies after 4006 and stops on 4914" {
     try gw.applyClose(4009);
     try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
     try std.testing.expectEqual(@as(?i64, 1), gw.committed_seq);
+
+    try gw.applyClose(4008);
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 1), gw.committed_seq);
+    try std.testing.expect(gw.rate_limit_wait);
 }
 
 const MockGateway = struct {
@@ -1290,7 +1308,7 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
         if (std.mem.indexOf(u8, first.data, "sess-1") != null) {
             state.resume_has_session.store(true, .release);
         }
-        if (std.mem.indexOf(u8, first.data, "\"seq\":1") != null) {
+        if (std.mem.indexOf(u8, first.data, "\"seq\":1") != null or std.mem.indexOf(u8, first.data, "\"seq\":2") != null) {
             state.resume_has_seq.store(true, .release);
         }
     }
@@ -1303,6 +1321,9 @@ fn serveResumeSocket(state: *ResumeMock, ws: *std.http.Server.WebSocket) !void {
     if (first_healthy) {
         try ws.writeMessage("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\"}}", .text);
         if (state.close_code) |code| {
+            if (state.send_dispatch) {
+                try ws.writeMessage("{\"id\":\"e1\",\"op\":0,\"s\":2,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hi\",\"author\":{\"user_openid\":\"U\"}}}", .text);
+            }
             var payload: [2]u8 = undefined;
             std.mem.writeInt(u16, &payload, code, .big);
             try ws.writeMessage(&payload, .connection_close);
@@ -1574,6 +1595,11 @@ fn startCloseGateway(state: *ResumeMock, gw: *Gateway, tokens: *token.Manager, h
     };
 }
 
+fn commitDurableSeq(ctx: ?*anyopaque, parsed: *event.ParsedEvent) void {
+    const gw: *Gateway = @ptrCast(@alignCast(ctx.?));
+    if (parsed.sequence) |seq| gw.commitSeq(seq);
+}
+
 test "close 4009 resumes only after committed seq" {
     const io = std.testing.io;
     var state: ResumeMock = .{
@@ -1611,6 +1637,116 @@ test "close 4009 resumes only after committed seq" {
     try std.testing.expectError(error.Disconnected, gw.runOnce());
     try std.testing.expect(state.saw_resume.load(.acquire));
     try std.testing.expect(state.resume_has_seq.load(.acquire));
+}
+
+test "close 4008 keeps the session for resume" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+        .close_code = 4008,
+        .send_dispatch = true,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var gw: Gateway = undefined;
+    startCloseGateway(&state, &gw, &tokens, &http, api_base);
+    gw.options.handler = commitDurableSeq;
+    gw.options.handler_ctx = &gw;
+    defer gw.deinit();
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expectEqual(@as(?u16, 4008), gw.last_close_code);
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 2), gw.committed_seq);
+    try std.testing.expect(gw.rate_limit_wait);
+
+    try std.testing.expectError(error.Disconnected, gw.runOnce());
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(@as(?i64, 2), gw.committed_seq);
+    try std.testing.expect(state.saw_resume.load(.acquire));
+    try std.testing.expect(state.resume_has_session.load(.acquire));
+    try std.testing.expect(state.resume_has_seq.load(.acquire));
+}
+
+test "close 4008 waits longer than the normal reconnect backoff" {
+    const io = std.testing.io;
+    var state: ResumeMock = .{
+        .io = io,
+        .server = undefined,
+        .scenario = .reconnect_then_resume,
+        .close_code = 4008,
+    };
+    const port = try startResumeMock(&state);
+    defer state.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, resumeMockServe, .{&state});
+    defer stopResumeMock(&state, thread);
+
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var base_buf: [64]u8 = undefined;
+    const api_base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{port});
+    var tokens: token.Manager = .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .http = &http,
+        .api_base = api_base,
+        .credentials = .{ .app_id = "app", .client_secret = "secretsecretsecretsecretsecr" },
+    };
+    defer tokens.deinit();
+    var gw: Gateway = undefined;
+    startCloseGateway(&state, &gw, &tokens, &http, api_base);
+    defer gw.deinit();
+
+    var capture: RunCapture = .{ .gw = &gw };
+    const run_thread = try std.Thread.spawn(.{}, RunCapture.run, .{&capture});
+    var joined = false;
+    defer {
+        gw.stop();
+        if (!joined) run_thread.join();
+    }
+
+    var spins: u32 = 0;
+    while (gw.last_backoff_ms.load(.acquire) == 0) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const waited = gw.last_backoff_ms.load(.acquire);
+    try std.testing.expectEqual(@as(?u16, 4008), gw.last_close_code);
+    try std.testing.expectEqualStrings("sess-1", gw.session_id.?);
+    try std.testing.expectEqual(rateLimitDelayMs(1), waited);
+    try std.testing.expect(waited > reconnectDelayMs(1, 0));
+    try std.testing.expect(waited > reconnectDelayMs(1, 5));
+    gw.commitSeq(1);
+    try std.testing.expectEqual(@as(?i64, 1), gw.committed_seq);
+    try waitWsHits(&state, 2);
+    spins = 0;
+    while (!state.saw_resume.load(.acquire)) : (spins += 1) {
+        if (spins > 400) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(state.resume_has_session.load(.acquire));
+    try std.testing.expect(state.resume_has_seq.load(.acquire));
+    gw.stop();
+    run_thread.join();
+    joined = true;
+    try std.testing.expect(capture.err == null);
 }
 
 test "close 4006 identifies on the next connection" {
@@ -1737,6 +1873,15 @@ test "reconnect delay uses the configured base and caps" {
     try std.testing.expectEqual(@as(u32, 32000), reconnectDelayMs(1000, 9));
     try std.testing.expectEqual(@as(u32, 40), reconnectDelayMs(40, 0));
     try std.testing.expectEqual(@as(u32, 0), reconnectDelayMs(0, 3));
+}
+
+test "close 4008 delay is longer than the capped reconnect backoff" {
+    try std.testing.expectEqual(@as(u32, 64000), rateLimitDelayMs(1000));
+    try std.testing.expect(rateLimitDelayMs(1000) > reconnectDelayMs(1000, 0));
+    try std.testing.expect(rateLimitDelayMs(1000) > reconnectDelayMs(1000, 9));
+    try std.testing.expectEqual(@as(u32, 64), rateLimitDelayMs(1));
+    try std.testing.expect(rateLimitDelayMs(1) > reconnectDelayMs(1, 5));
+    try std.testing.expectEqual(@as(u32, 0), rateLimitDelayMs(0));
 }
 
 const RunCapture = struct {
