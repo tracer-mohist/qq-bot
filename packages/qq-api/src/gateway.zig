@@ -80,6 +80,7 @@ pub const Gateway = struct {
     max_backoff_ms: std.atomic.Value(u32) = .init(0),
     stop_flag: std.atomic.Value(bool) = .init(false),
     write_mutex: std.Io.Mutex = .init,
+    socket_mutex: std.Io.Mutex = .init,
     socket: ?*Socket = null,
 
     /// Caller supplies the last committed dispatch `s` after durable commit.
@@ -112,7 +113,9 @@ pub const Gateway = struct {
 
     pub fn stop(self: *Gateway) void {
         self.stop_flag.store(true, .release);
-        if (self.socket) |sock| sock.close();
+        self.socket_mutex.lockUncancelable(self.io);
+        defer self.socket_mutex.unlock(self.io);
+        if (self.socket) |sock| sock.shutdown();
     }
 
     pub fn run(self: *Gateway) !void {
@@ -145,18 +148,29 @@ pub const Gateway = struct {
         self.reconnect_attempt = 0;
     }
 
+    fn publishSocket(self: *Gateway, sock: *Socket) void {
+        self.socket_mutex.lockUncancelable(self.io);
+        defer self.socket_mutex.unlock(self.io);
+        self.socket = sock;
+        if (self.stop_flag.load(.acquire)) sock.shutdown();
+    }
+
+    fn releaseSocket(self: *Gateway, sock: *Socket) void {
+        self.socket_mutex.lockUncancelable(self.io);
+        sock.close();
+        self.socket = null;
+        self.socket_mutex.unlock(self.io);
+        self.allocator.destroy(sock);
+    }
+
     fn runOnce(self: *Gateway) !void {
         const url = try fetchGatewayUrl(self.allocator, self.http, self.tokens, self.api_base);
         defer self.allocator.free(url);
         log.info("connecting gateway", .{});
 
         const sock = try Socket.connect(self.allocator, self.io, url);
-        self.socket = sock;
-        defer {
-            sock.close();
-            self.allocator.destroy(sock);
-            self.socket = null;
-        }
+        self.publishSocket(sock);
+        defer self.releaseSocket(sock);
 
         const hello_text = try self.readGatewayText(sock);
         defer self.allocator.free(hello_text);
@@ -242,8 +256,9 @@ pub const Gateway = struct {
             const ready = try std.json.parseFromValueLeaky(Ready, parsed.arena.allocator(), parsed.payload.d, .{
                 .ignore_unknown_fields = true,
             });
+            const next_session = try self.allocator.dupe(u8, ready.session_id);
             if (self.session_id) |id| self.allocator.free(id);
-            self.session_id = try self.allocator.dupe(u8, ready.session_id);
+            self.session_id = next_session;
             self.committed_seq = null;
             self.markHealthySession();
             log.info("gateway ready", .{});
@@ -255,9 +270,9 @@ pub const Gateway = struct {
             return;
         }
 
-        var parsed_event = event.parseEvent(self.allocator, raw) catch {
-            log.warn("dispatch parse failed for {s}", .{type_name});
-            return;
+        var parsed_event = event.parseEvent(self.allocator, raw) catch |err| {
+            log.warn("dispatch parse failed for {s}: {s}", .{ type_name, @errorName(err) });
+            return err;
         };
         defer parsed_event.deinit();
         log.info("dispatch event {s}", .{type_name});
@@ -385,7 +400,7 @@ const Socket = struct {
     write_buf: []u8,
     tls_read_buf: []u8,
     tls_write_buf: []u8,
-    closed: bool = false,
+    stopped: std.atomic.Value(bool) = .init(false),
     close_code: u16 = 1005,
 
     fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8) !*Socket {
@@ -524,9 +539,13 @@ const Socket = struct {
         }
     }
 
+    fn shutdown(self: *Socket) void {
+        if (self.stopped.swap(true, .acq_rel)) return;
+        self.stream.shutdown(self.io, .both) catch {};
+    }
+
     fn close(self: *Socket) void {
-        if (self.closed) return;
-        self.closed = true;
+        self.shutdown();
         self.stream.close(self.io);
         self.ca_bundle.deinit(self.allocator);
         self.freeBuffers();
@@ -660,6 +679,19 @@ test "READY stores session and sequence for later resume" {
     try gw.handlePayload(null, "{\"op\":0,\"s\":5,\"t\":\"RESUMED\",\"d\":{}}");
     try std.testing.expectEqualStrings("sess-9", gw.session_id.?);
     try std.testing.expectEqual(@as(?i64, 5), gw.last_seq);
+
+    try gw.handlePayload(null, "{\"op\":0,\"s\":6,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-10\"}}");
+    try std.testing.expectEqualStrings("sess-10", gw.session_id.?);
+    try std.testing.expect(gw.committed_seq == null);
+}
+
+test "malformed dispatch is returned instead of dropped" {
+    var gw = testGateway();
+    defer gw.deinit();
+    try std.testing.expectError(
+        error.MissingField,
+        gw.handlePayload(null, "{\"op\":0,\"s\":1,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{}}"),
+    );
 }
 
 test "reconnect opcode keeps session for resume" {
@@ -1118,7 +1150,7 @@ test "invalid session identifies again even when d is true" {
     var state: ResumeMock = .{
         .io = io,
         .server = undefined,
-        .scenario = .invalid_then_identify,
+        .scenario = .invalid_then_resume,
     };
     const port = try startResumeMock(&state);
     defer state.server.deinit(io);
