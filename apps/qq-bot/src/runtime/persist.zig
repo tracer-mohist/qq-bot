@@ -94,20 +94,34 @@ pub fn boundJournal(io: Io, dir_path: []const u8) !void {
 }
 
 pub fn retainedLogSeq(io: Io, allocator: Allocator, dir_path: []const u8) !?u64 {
-    var oldest: ?u64 = null;
     if (try readNamed(io, allocator, dir_path, "snapshot.json")) |bytes| {
         defer allocator.free(bytes);
         if (decodeSnapshot(bytes)) |snapshot| {
-            oldest = snapshot.log_seq;
-        } else |_| {}
+            var oldest = snapshot.log_seq;
+            if (try readNamed(io, allocator, dir_path, "snapshot.prev")) |prev_bytes| {
+                defer allocator.free(prev_bytes);
+                // A valid current snapshot is the load image. A corrupt previous
+                // image cannot be used for fallback, matching loadValid.
+                if (decodeSnapshot(prev_bytes)) |previous| {
+                    oldest = @min(oldest, previous.log_seq);
+                } else |err| switch (err) {
+                    error.CorruptSnapshot => {},
+                    error.OutOfMemory => return err,
+                }
+            }
+            return oldest;
+        } else |err| switch (err) {
+            error.CorruptSnapshot => {},
+            error.OutOfMemory => return err,
+        }
     }
     if (try readNamed(io, allocator, dir_path, "snapshot.prev")) |bytes| {
         defer allocator.free(bytes);
-        if (decodeSnapshot(bytes)) |snapshot| {
-            oldest = if (oldest) |current| @min(current, snapshot.log_seq) else snapshot.log_seq;
-        } else |_| {}
+        const snapshot = try decodeSnapshot(bytes);
+        return snapshot.log_seq;
     }
-    return oldest;
+    if (try fileExists(io, dir_path, "snapshot.json")) return error.CorruptSnapshot;
+    return null;
 }
 
 pub fn recoverJournal(io: Io, allocator: Allocator, dir_path: []const u8) !void {
@@ -385,6 +399,28 @@ test "retained log sequence is the oldest valid snapshot" {
     defer std.testing.allocator.free(second);
     try saveAtomic(io, dir_path, second);
     try std.testing.expectEqual(@as(?u64, 3), try retainedLogSeq(io, std.testing.allocator, dir_path));
+}
+
+test "corrupt retained snapshot is not ignored" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir_path);
+    const first = try encodeSnapshot(std.testing.allocator, .{ .sessions = "S one\n", .log_seq = 3 });
+    defer std.testing.allocator.free(first);
+    try saveAtomic(io, dir_path, first);
+    const second = try encodeSnapshot(std.testing.allocator, .{ .sessions = "S two\n", .log_seq = 8 });
+    defer std.testing.allocator.free(second);
+    try saveAtomic(io, dir_path, second);
+    const current = try std.fmt.allocPrint(std.testing.allocator, "{s}/snapshot.json", .{dir_path});
+    defer std.testing.allocator.free(current);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = current, .data = "corrupt-current" });
+    try std.testing.expectEqual(@as(?u64, 3), try retainedLogSeq(io, std.testing.allocator, dir_path));
+    const previous = try std.fmt.allocPrint(std.testing.allocator, "{s}/snapshot.prev", .{dir_path});
+    defer std.testing.allocator.free(previous);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = previous, .data = "corrupt-prev" });
+    try std.testing.expectError(error.CorruptSnapshot, retainedLogSeq(io, std.testing.allocator, dir_path));
 }
 
 test "durable snapshot bounds journal.log" {
