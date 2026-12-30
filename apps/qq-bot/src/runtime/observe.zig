@@ -221,7 +221,7 @@ fn writeLine(raw: []const u8) !void {
     }
 
     var buf: [256]u8 = undefined;
-    var writer = Io.File.Writer.init(.stderr(), io, &buf);
+    var writer = Io.File.Writer.initStreaming(.stderr(), io, &buf);
     try writer.interface.writeAll(redacted);
     try writer.interface.writeAll("\n");
     try writer.interface.flush();
@@ -427,4 +427,61 @@ test "error events use the same JSON format" {
     try std.testing.expect(std.mem.indexOf(u8, line, "\"level\":\"error\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"event\":\"reply failed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"err\":\"SendFailed\"") != null);
+}
+
+test "stderr file redirect keeps every operational line" {
+    const io = std.testing.io;
+    bind(io, &.{});
+    defer unbind();
+    stopCapture();
+    failWrites(false);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "stderr.log", .{});
+    defer file.close(io);
+
+    const stderr_fd = Io.File.stderr().handle;
+    const saved = try posixDup(stderr_fd);
+    defer posixClose(saved);
+    try posixDup2(file.handle, stderr_fd);
+    defer posixDup2(saved, stderr_fd) catch {};
+
+    try logStd(.info, "qq_bot", "first-operational-line");
+    try logStd(.warn, "qq_bot", "second-operational-line");
+    try logError("startup failed", error.ConfigNotFound);
+    try posixDup2(saved, stderr_fd);
+
+    const contents = try tmp.dir.readFileAlloc(io, "stderr.log", std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(contents);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "\"msg\":\"first-operational-line\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "\"msg\":\"second-operational-line\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "\"event\":\"startup failed\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, contents, "\n"));
+}
+
+fn posixDup(fd: std.posix.fd_t) !std.posix.fd_t {
+    while (true) {
+        const rc = std.posix.system.dup(fd);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
+}
+
+fn posixDup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) !void {
+    while (true) {
+        const rc = std.posix.system.dup2(old_fd, new_fd);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
+}
+
+fn posixClose(fd: std.posix.fd_t) void {
+    _ = std.posix.system.close(fd);
 }
