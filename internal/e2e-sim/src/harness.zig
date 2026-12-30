@@ -160,8 +160,8 @@ fn stopRunner(harness: *Harness, app: *qq_bot.app.App, thread: std.Thread) void 
     if (app.gateway) |gateway| {
         gateway.stop_flag.store(true, .release);
     }
-    harness.qq.dropWebsocket();
-    harness.qq.wakeGateway();
+    harness.qq.dropWebsocket() catch |err| harness.qq.recordError(err);
+    harness.qq.wakeGateway() catch |err| harness.qq.recordError(err);
     thread.join();
 }
 
@@ -458,7 +458,7 @@ test "malformed dispatch is skipped and resume advances past it" {
 
     harness.qq.resumed.store(false, .seq_cst);
     harness.qq.identified.store(false, .seq_cst);
-    harness.qq.dropWebsocket();
+    try harness.qq.dropWebsocket();
     try waitResume(io, &harness.qq);
     try std.testing.expect(harness.qq.resume_session_ok.load(.seq_cst));
     try std.testing.expect(harness.qq.resume_seq.load(.seq_cst) > bad_seq);
@@ -495,7 +495,7 @@ test "reconnect after a durable commit resumes from the last committed seq" {
 
     harness.qq.resumed.store(false, .seq_cst);
     harness.qq.identified.store(false, .seq_cst);
-    harness.qq.dropWebsocket();
+    try harness.qq.dropWebsocket();
     try waitResume(io, &harness.qq);
     try std.testing.expect(harness.qq.resume_session_ok.load(.seq_cst));
     try std.testing.expectEqual(committed, harness.qq.resume_seq.load(.seq_cst));

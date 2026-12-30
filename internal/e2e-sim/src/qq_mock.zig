@@ -4,6 +4,7 @@
 //! contacts QQ hosts.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const net = @import("net.zig");
@@ -45,6 +46,7 @@ pub const Mock = struct {
     heartbeat_acks: std.atomic.Value(u32) = .init(0),
     wake_requested: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(std.Thread) = .empty,
+    serve_error: ?anyerror = null,
 
     pub fn start(allocator: Allocator, io: Io) !Mock {
         return .{
@@ -80,6 +82,12 @@ pub const Mock = struct {
         self.replies.deinit(self.allocator);
         self.mutex.unlock(self.io);
         self.server.deinit(self.io);
+        if (builtin.is_test) {
+            if (self.serve_error) |err| {
+                std.debug.print("qq mock failed: {s}\n", .{@errorName(err)});
+                unreachable;
+            }
+        }
         self.* = undefined;
     }
 
@@ -121,25 +129,37 @@ pub const Mock = struct {
         try self.sendDispatch(payload);
     }
 
-    pub fn wakeGateway(self: *Mock) void {
+    pub fn wakeGateway(self: *Mock) !void {
         self.wake_requested.store(true, .seq_cst);
         self.mutex.lockUncancelable(self.io);
         const ws = self.ws;
         self.mutex.unlock(self.io);
         if (ws) |socket| {
-            socket.writeMessage(&.{}, .ping) catch {};
+            socket.writeMessage(&.{}, .ping) catch |err| {
+                if (self.drop_ws.load(.seq_cst) or self.stop.load(.seq_cst) or connectionEnded(err)) return;
+                return err;
+            };
         }
     }
 
-    pub fn dropWebsocket(self: *Mock) void {
+    pub fn dropWebsocket(self: *Mock) !void {
         self.drop_ws.store(true, .seq_cst);
         self.ws_connected.store(false, .seq_cst);
         self.identified.store(false, .seq_cst);
         self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (self.ws_stream) |stream| {
-            stream.shutdown(self.io, .both) catch {};
+            stream.shutdown(self.io, .both) catch |err| {
+                if (err == error.SocketUnconnected or connectionEnded(err)) return;
+                return err;
+            };
         }
-        self.mutex.unlock(self.io);
+    }
+
+    pub fn recordError(self: *Mock, err: anyerror) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.serve_error == null) self.serve_error = err;
     }
 
     pub fn replyCount(self: *Mock) usize {
@@ -185,29 +205,49 @@ pub const Mock = struct {
     }
 };
 
+fn connectionEnded(err: anyerror) bool {
+    return err == error.EndOfStream or
+        err == error.ConnectionResetByPeer or
+        err == error.BrokenPipe or
+        err == error.HttpConnectionClosing or
+        err == error.HttpRequestTruncated;
+}
+
 fn unblock(mock: *Mock) void {
-    const addr = Io.net.IpAddress.parse(net.loopback_host, mock.port()) catch return;
-    if (addr.connect(mock.io, .{ .mode = .stream })) |stream| {
-        stream.close(mock.io);
-    } else |_| {}
+    const addr = Io.net.IpAddress.parse(net.loopback_host, mock.port()) catch |err| {
+        mock.recordError(err);
+        return;
+    };
+    const stream = addr.connect(mock.io, .{ .mode = .stream }) catch |err| {
+        mock.recordError(err);
+        return;
+    };
+    stream.close(mock.io);
 }
 
 fn acceptLoop(mock: *Mock) void {
     while (!mock.stop.load(.seq_cst)) {
-        const stream = mock.server.accept(mock.io) catch return;
+        const stream = mock.server.accept(mock.io) catch |err| {
+            if (!mock.stop.load(.seq_cst)) mock.recordError(err);
+            return;
+        };
         if (mock.stop.load(.seq_cst)) {
             stream.close(mock.io);
             return;
         }
-        const worker = std.Thread.spawn(.{}, handleOwned, .{ mock, stream }) catch {
+        const worker = std.Thread.spawn(.{}, handleOwned, .{ mock, stream }) catch |err| {
             stream.close(mock.io);
-            continue;
+            mock.recordError(err);
+            mock.stop.store(true, .seq_cst);
+            return;
         };
         mock.mutex.lockUncancelable(mock.io);
-        mock.workers.append(mock.allocator, worker) catch {
+        mock.workers.append(mock.allocator, worker) catch |err| {
             mock.mutex.unlock(mock.io);
             worker.join();
-            continue;
+            mock.recordError(err);
+            mock.stop.store(true, .seq_cst);
+            return;
         };
         mock.mutex.unlock(mock.io);
     }
@@ -215,7 +255,10 @@ fn acceptLoop(mock: *Mock) void {
 
 fn handleOwned(mock: *Mock, stream: Io.net.Stream) void {
     defer stream.close(mock.io);
-    handleConnection(mock, stream) catch {};
+    handleConnection(mock, stream) catch |err| {
+        if (mock.stop.load(.seq_cst) or mock.drop_ws.load(.seq_cst) or connectionEnded(err)) return;
+        mock.recordError(err);
+    };
 }
 
 fn handleConnection(mock: *Mock, stream: Io.net.Stream) !void {
@@ -226,12 +269,15 @@ fn handleConnection(mock: *Mock, stream: Io.net.Stream) !void {
     var http_server = std.http.Server.init(&reader.interface, &writer.interface);
 
     while (!mock.stop.load(.seq_cst)) {
-        var request = http_server.receiveHead() catch return;
+        var request = http_server.receiveHead() catch |err| {
+            if (connectionEnded(err)) return;
+            return err;
+        };
         const target = request.head.target;
 
         switch (request.upgradeRequested()) {
             .websocket => |key| {
-                const ws_key = key orelse return;
+                const ws_key = key orelse return error.MissingKey;
                 var ws = try request.respondWebSocket(.{ .key = ws_key });
                 try ws.flush();
                 try serveWebsocket(mock, stream, &ws);
@@ -339,12 +385,15 @@ fn serveWebsocket(mock: *Mock, stream: Io.net.Stream, ws: *std.http.Server.WebSo
 
     while (!mock.stop.load(.seq_cst) and !mock.drop_ws.load(.seq_cst)) {
         if (mock.wake_requested.load(.seq_cst)) {
-            ws.writeMessage("{\"op\":11}", .text) catch {};
+            try ws.writeMessage("{\"op\":11}", .text);
             return;
         }
-        const message = ws.readSmallMessage() catch return;
+        const message = ws.readSmallMessage() catch |err| {
+            if (mock.stop.load(.seq_cst) or mock.drop_ws.load(.seq_cst) or connectionEnded(err)) return;
+            return err;
+        };
         if (mock.wake_requested.load(.seq_cst)) {
-            ws.writeMessage("{\"op\":11}", .text) catch {};
+            try ws.writeMessage("{\"op\":11}", .text);
             return;
         }
         if (message.opcode != .text) continue;
@@ -357,9 +406,9 @@ fn handleGatewayPayload(mock: *Mock, ws: *std.http.Server.WebSocket, payload: []
         op: i64 = -1,
         d: ?std.json.Value = null,
     };
-    var parsed = std.json.parseFromSlice(Envelope, mock.allocator, payload, .{
+    var parsed = try std.json.parseFromSlice(Envelope, mock.allocator, payload, .{
         .ignore_unknown_fields = true,
-    }) catch return;
+    });
     defer parsed.deinit();
 
     switch (parsed.value.op) {

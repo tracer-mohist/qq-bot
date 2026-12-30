@@ -290,6 +290,7 @@ pub const App = struct {
         }, self.runtime.webhook_bind, self.runtime.webhook_port);
         self.webhook_server = &server;
         defer self.webhook_server = null;
+        defer server.deinit();
         defer server.stop();
         server.serve();
         if (self.handler_error) |err| {

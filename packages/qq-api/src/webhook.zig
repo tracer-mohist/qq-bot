@@ -145,6 +145,7 @@ pub const Server = struct {
     config: Config,
     net: std.Io.net.Server,
     stop_flag: std.atomic.Value(bool) = .init(false),
+    listen_open: std.atomic.Value(bool) = .init(true),
 
     pub fn listen(allocator: std.mem.Allocator, io: std.Io, config: Config, address: []const u8, listen_port: u16) !Server {
         const addr = try std.Io.net.IpAddress.parseIp4(address, listen_port);
@@ -162,12 +163,30 @@ pub const Server = struct {
 
     pub fn stop(self: *Server) void {
         self.stop_flag.store(true, .release);
+        if (!self.listen_open.load(.acquire)) return;
+        const stream = self.net.socket.address.connect(self.io, .{ .mode = .stream }) catch |err| {
+            log.warn("webhook stop wake failed: {s}", .{@errorName(err)});
+            return;
+        };
+        stream.close(self.io);
+    }
+
+    pub fn deinit(self: *Server) void {
+        if (!self.listen_open.swap(false, .acq_rel)) return;
         self.net.deinit(self.io);
     }
 
     pub fn serve(self: *Server) void {
         while (!self.stop_flag.load(.acquire)) {
-            const stream = self.net.accept(self.io) catch return;
+            const stream = self.net.accept(self.io) catch |err| {
+                if (self.stop_flag.load(.acquire)) return;
+                log.warn("webhook accept failed: {s}", .{@errorName(err)});
+                return;
+            };
+            if (self.stop_flag.load(.acquire)) {
+                stream.close(self.io);
+                return;
+            }
             self.handleStream(stream) catch |err| {
                 log.warn("webhook connection failed: {s}", .{@errorName(err)});
             };
@@ -183,7 +202,10 @@ pub const Server = struct {
         var http_server = std.http.Server.init(&reader.interface, &writer.interface);
 
         while (true) {
-            var request = http_server.receiveHead() catch return;
+            var request = http_server.receiveHead() catch |err| switch (err) {
+                error.HttpConnectionClosing, error.HttpRequestTruncated => return,
+                else => return err,
+            };
             if (request.head.method != .POST) {
                 try request.respond("method not allowed", .{ .status = .method_not_allowed, .keep_alive = false });
                 return;
@@ -553,10 +575,8 @@ test "http server accepts a signed dispatch" {
     const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
     defer {
         server.stop();
-        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
-            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
         thread.join();
+        server.deinit();
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -599,10 +619,8 @@ test "http server rejects a bad signature" {
     const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
     defer {
         server.stop();
-        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
-            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
         thread.join();
+        server.deinit();
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
@@ -639,10 +657,8 @@ test "http server rejects duplicate signature headers" {
     const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
     defer {
         server.stop();
-        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", bound)) |addr| {
-            if (addr.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        } else |_| {}
         thread.join();
+        server.deinit();
     }
 
     const body = "{\"id\":\"evt\",\"op\":0,\"t\":\"C2C_MESSAGE_CREATE\",\"d\":{\"id\":\"m1\",\"content\":\"hello\",\"author\":{\"user_openid\":\"U\"}}}";
