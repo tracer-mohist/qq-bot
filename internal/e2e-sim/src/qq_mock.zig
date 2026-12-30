@@ -36,6 +36,10 @@ pub const Mock = struct {
     ws: ?*std.http.Server.WebSocket = null,
     ws_stream: ?Io.net.Stream = null,
     replies: std.ArrayList(Reply) = .empty,
+    reject_code: ?i64 = null,
+    reject_left: u32 = 0,
+    send_attempts: u32 = 0,
+    last_attempt_seq: i32 = 0,
     seen_auth: std.atomic.Value(bool) = .init(false),
     wake_requested: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(std.Thread) = .empty,
@@ -161,6 +165,25 @@ pub const Mock = struct {
         defer self.mutex.unlock(self.io);
         if (index >= self.replies.items.len) return null;
         return self.replies.items[index].msg_seq;
+    }
+
+    pub fn sendAttemptCount(self: *Mock) u32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.send_attempts;
+    }
+
+    pub fn lastAttemptSeq(self: *Mock) i32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.last_attempt_seq;
+    }
+
+    pub fn rejectNext(self: *Mock, code: i64, times: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.reject_code = code;
+        self.reject_left = times;
     }
 
     fn nextSeq(self: *Mock) i64 {
@@ -317,6 +340,19 @@ fn recordReply(
     defer parsed.deinit();
 
     mock.mutex.lockUncancelable(mock.io);
+    mock.send_attempts += 1;
+    mock.last_attempt_seq = parsed.value.msg_seq;
+    if (mock.reject_code) |code| {
+        if (mock.reject_left > 0) {
+            mock.reject_left -= 1;
+            if (mock.reject_left == 0) mock.reject_code = null;
+            mock.mutex.unlock(mock.io);
+            const reject_body = try std.fmt.allocPrint(mock.allocator, "{{\"err_code\":{d},\"message\":\"rejected\"}}", .{code});
+            defer mock.allocator.free(reject_body);
+            try net.respondJson(request, .ok, reject_body);
+            return;
+        }
+    }
     mock.replies.append(mock.allocator, .{
         .content = try mock.allocator.dupe(u8, parsed.value.content),
         .msg_seq = parsed.value.msg_seq,

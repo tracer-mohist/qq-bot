@@ -74,6 +74,21 @@ pub fn logError(event: []const u8, err: anyerror) !void {
     try emitApp(.err, event, err);
 }
 
+pub fn logSendRejection(err_code: ?i64, http_status: u16, dropped: bool) !void {
+    const allocator = std.heap.page_allocator;
+    var allocating: Io.Writer.Allocating = .init(allocator);
+    defer allocating.deinit();
+    try std.json.Stringify.value(.{
+        .level = "warning",
+        .scope = "qq_bot",
+        .event = "send rejected",
+        .err_code = err_code,
+        .http_status = http_status,
+        .dropped = dropped,
+    }, .{}, &allocating.writer);
+    try writeLine(allocating.written());
+}
+
 pub fn droppedCount() u64 {
     return dropped_lines.load(.seq_cst);
 }
@@ -413,6 +428,20 @@ test "logFn drops a line when the writer fails and continues" {
     try std.testing.expect(std.mem.indexOf(u8, captured(), "\"level\":\"error\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured(), "\"event\":\"dropped log lines: 1\"") != null);
     try std.testing.expectEqual(@as(u64, 0), droppedCount());
+}
+
+test "send rejection logs include the error code" {
+    const io = std.testing.io;
+    bind(io, &.{});
+    defer unbind();
+    startCapture(std.testing.allocator);
+    defer stopCapture();
+
+    try logSendRejection(40054004, 200, true);
+    const line = std.mem.trim(u8, captured(), "\n");
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"event\":\"send rejected\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"err_code\":40054004") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"dropped\":true") != null);
 }
 
 test "error events use the same JSON format" {
